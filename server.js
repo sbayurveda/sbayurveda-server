@@ -56,6 +56,13 @@ import fs from "fs";
 import { findOrphanedPayments, summariseReconciliation } from "./reconcile.js";
 import { validateCoupon } from "./coupons.js";
 import {
+  config as rebuildConfig,
+  cooldownRemaining,
+  dispatchRebuild,
+  latestRun,
+  statusMessage,
+} from "./siteRebuild.js";
+import {
   savePending,
   readRecord,
   markCompleted,
@@ -739,6 +746,60 @@ app.post("/api/admin/store/sync", adminWriteLimiter, requireAdmin, async (req, r
   // a sync does not wait on a few hundred WooCommerce writes.
   topUpInvoiceNumbers().catch((err) => console.error("invoice numbering:", err.message));
   res.json({ success: true, ...result });
+});
+
+// ---------------------------------------------------------------------------
+// Rebuilding the public site, so a price change reaches the Google feed.
+//
+// The feed and the prices baked into the prerendered product pages are
+// written by the frontend's build. It runs nightly, but after a deliberate
+// price change the shop owner should not have to wait until 03:00, so this
+// asks GitHub Actions to run the same workflow now.
+// ---------------------------------------------------------------------------
+
+let lastRebuildAt = null;
+
+app.get("/api/admin/site/rebuild", adminDataLimiter, requireAdmin, async (req, res) => {
+  const { token, cooldownMs } = rebuildConfig();
+  const configured = Boolean(token);
+  // GitHub being unreachable must not break the settings page.
+  const run = configured ? await latestRun().catch(() => null) : null;
+  const cooldownMsRemaining = cooldownRemaining(lastRebuildAt, Date.now(), cooldownMs);
+  res.json({
+    success: true,
+    configured,
+    run,
+    cooldownMsRemaining,
+    message: statusMessage({ run, cooldownMsRemaining, configured }),
+  });
+});
+
+app.post("/api/admin/site/rebuild", adminWriteLimiter, requireAdmin, async (req, res) => {
+  const { cooldownMs } = rebuildConfig();
+  const remaining = cooldownRemaining(lastRebuildAt, Date.now(), cooldownMs);
+  if (remaining > 0) {
+    return res.status(429).json({
+      error: statusMessage({ cooldownMsRemaining: remaining }),
+      cooldownMsRemaining: remaining,
+    });
+  }
+
+  try {
+    await dispatchRebuild();
+  } catch (err) {
+    // Only start the cooldown once something was actually queued, so a
+    // misconfiguration does not also lock the button for three minutes.
+    const status = err.code === "unconfigured" ? 503 : err.code === "forbidden" ? 502 : 502;
+    return res.status(status).json({ error: err.message, code: err.code || null });
+  }
+
+  lastRebuildAt = Date.now();
+  res.json({
+    success: true,
+    // GitHub takes a moment to register the run, so the page polls rather
+    // than expecting it in this response.
+    message: "Rebuilding. Your prices will be in the Google feed in a few minutes.",
+  });
 });
 
 // Puts a series issued out of order back into date order. One-off: the
