@@ -23,6 +23,7 @@ import {
   buildCustomers, customerSummary, codRisks, filterCustomers, statesPresent, phoneKey,
 } from "./customers.js";
 import { buildMtr } from "./mtr.js";
+import { searchOrders } from "./orderSearch.js";
 import { buildInvoice } from "./invoice.js";
 import { productsToCsv, csvToProducts, planImport } from "./productCsv.js";
 import {
@@ -519,6 +520,11 @@ app.post("/api/admin/login", adminLoginLimiter, (req, res) => {
 app.get("/api/admin/orders", adminDataLimiter, requireAdmin, async (req, res) => {
   try {
     const { page, perPage, after, before, status, search } = req.query;
+    // A search covers every order in the local copy, not just the latest page
+    // WooCommerce would return, so an older order number is still found.
+    if (search && String(search).trim() && allOrders().length) {
+      return res.json({ success: true, ...searchOrders(allOrders(), { search, status, after, before, page, perPage }) });
+    }
     const result = await listWooOrders({
       page: Number(page) || 1,
       perPage: Number(perPage) || 50,
