@@ -127,6 +127,12 @@ export async function syncOrders() {
   return state.orders.length;
 }
 
+// Run after every successful sync — scheduled, startup and manual alike.
+// Invoice numbering used to be called only from the manual Sync button, so an
+// order placed after the last time someone pressed it had no invoice number
+// at all until they did.
+let afterSync = null;
+
 export async function syncAll({ reason = "scheduled" } = {}) {
   if (state.syncing) return { skipped: "already running" };
   state.syncing = true;
@@ -136,6 +142,11 @@ export async function syncAll({ reason = "scheduled" } = {}) {
     const orders = await syncOrders();
     state.lastError = null;
     console.log(`store: synced ${products} products and ${orders} orders in ${Date.now() - started}ms (${reason})`);
+    // Behind the sync rather than in front of its result, so a sync does not
+    // wait on a few hundred WooCommerce writes.
+    if (afterSync) {
+      Promise.resolve().then(afterSync).catch((err) => console.error("store: after-sync step failed:", err.message));
+    }
     return { products, orders, ms: Date.now() - started };
   } catch (err) {
     // A failed sync leaves the previous copy in place. Stale data beats an
@@ -151,7 +162,8 @@ export async function syncAll({ reason = "scheduled" } = {}) {
 // Loads whatever the last run left on disk, then refreshes in the background.
 // The dashboard is usable within milliseconds of a restart instead of waiting
 // out a full crawl of WooCommerce.
-export function startStore() {
+export function startStore({ onSynced } = {}) {
+  afterSync = onSynced || null;
   for (const name of ["products", "orders"]) {
     const snap = readSnapshot(name);
     if (!snap) continue;

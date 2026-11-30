@@ -741,10 +741,9 @@ app.get("/api/admin/store/status", adminDataLimiter, requireAdmin, (req, res) =>
 });
 
 app.post("/api/admin/store/sync", adminWriteLimiter, requireAdmin, async (req, res) => {
+  // Invoice numbers are topped up by the store's after-sync hook (see
+  // startStore below), the same as for every scheduled sync.
   const result = await syncAll({ reason: "manual" });
-  // Numbers are topped up behind the sync, not in front of the response, so
-  // a sync does not wait on a few hundred WooCommerce writes.
-  topUpInvoiceNumbers().catch((err) => console.error("invoice numbering:", err.message));
   res.json({ success: true, ...result });
 });
 
@@ -1776,7 +1775,7 @@ app.get("/api/order/:id", orderLookupLimiter, async (req, res) => {
   }
 });
 
-startStore();
+startStore({ onSynced: topUpInvoiceNumbers });
 cleanupMedia();
 
 app.listen(PORT, () => {
