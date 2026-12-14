@@ -429,13 +429,30 @@ describe("refunds subtract and cancellations count for nothing", () => {
     const { rows, summary } = buildMtr([
       sale({ id: 1, number: "1" }),                        //  +728
       sale({ id: 2, number: "2" }),                        //  +728
-      sale({ id: 3, number: "3", status: "refunded" }),    //  −728
+      sale({ id: 3, number: "3", status: "refunded" }),    //  +728 sold, −728 refunded
       sale({ id: 4, number: "4", status: "cancelled" }),   //     0
     ], { from: "2026-08-01", to: "2026-08-31" });
 
     const summed = rows.reduce((t, r) => t + paise(r["Invoice Amount"]), 0);
-    assert.equal(summed, paise(728), "two sales, one refunded, one cancelled = one sale");
-    assert.equal(paise(summary.invoiceTotal), paise(728), "the dashboard figure must agree");
+    assert.equal(summed, paise(1456), "two sales stand; the refunded one nets to nothing");
+    assert.equal(paise(summary.invoiceTotal), paise(1456), "the dashboard figure must agree");
+  });
+
+  test("a refunded order is reported as its sale and its refund", () => {
+    const { rows } = buildMtr([sale({ status: "refunded" })], { from: "2026-08-01", to: "2026-08-31" });
+    assert.deepEqual(rows.map((r) => r["Transaction Type"]), ["Shipment", "Refund"]);
+    assert.equal(paise(rows[0]["Invoice Amount"]), paise(728));
+    assert.equal(paise(rows[1]["Invoice Amount"]), paise(-728));
+    assert.equal(rows[0]["Credit Note No"], "", "the sale carries no credit note");
+  });
+
+  test("a refund of an earlier month's sale lands in the month it was given", () => {
+    const o = sale({ status: "refunded", dateCreated: "2026-08-30T10:00:00", dateModified: "2026-09-02T12:00:00" });
+    const aug = buildMtr([o], { from: "2026-08-01", to: "2026-08-31" });
+    const sep = buildMtr([o], { from: "2026-09-01", to: "2026-09-30" });
+    assert.equal(paise(aug.summary.invoiceTotal), paise(728), "August keeps the sale it filed");
+    assert.equal(paise(sep.summary.invoiceTotal), paise(-728), "September carries the credit note");
+    assert.deepEqual(sep.rows.map((r) => r["Transaction Type"]), ["Refund"]);
   });
 
   test("tax nets too, so refunded GST is not paid twice", () => {
@@ -443,7 +460,7 @@ describe("refunds subtract and cancellations count for nothing", () => {
       lineItems: [{ productId: 1, name: "X", sku: "", qty: 1, total: 266.67, totalTax: 13.33 }],
       total: "280.00", shippingTotal: 0, feeLines: [], ...over,
     });
-    const { summary } = buildMtr([taxed({ id: 1, number: "1" }), taxed({ id: 2, number: "2", status: "refunded" })],
+    const { summary } = buildMtr([taxed({ id: 2, number: "2", status: "refunded" })],
       { from: "2026-08-01", to: "2026-08-31" });
     assert.equal(paise(summary.totalTax), 0, "a sale and its refund cancel out");
     assert.equal(paise(summary.invoiceTotal), 0);

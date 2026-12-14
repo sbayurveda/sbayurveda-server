@@ -338,29 +338,46 @@ export function rowsToCsv(rows) {
  * and the list of orders whose lines did not add up to what was collected.
  */
 export function buildMtr(orders, { from, to, hsnByProductId = {}, rateOverrides = {} } = {}) {
-  const inRange = orders.filter((o) => {
-    const day = String(o.dateCreated || "").slice(0, 10);
-    return day >= from && day <= to;
-  });
+  const inPeriod = (value) => {
+    const day = String(value || "").slice(0, 10);
+    return Boolean(day) && day >= from && day <= to;
+  };
+  const opts = { hsnByProductId, rateOverrides };
+
+  // A refunded order is two events, not one: it was sold, and later its money
+  // went back. The return has to show both. Reporting only the refund row
+  // took the refund off a sale that was never added — three Swarna Bhasma
+  // orders refunded in December pulled that month's figure ₹2.18 lakh below
+  // what was actually sold, and below zero for those orders.
+  //
+  // The sale belongs to the month it was made; the refund to the month of
+  // its credit note. A sale and refund in the same month net to nothing, and
+  // a refund of an earlier month's sale is a negative in the month it was
+  // given — without disturbing a month already filed.
+  const entries = [];
+  for (const order of orders) {
+    const refunded = transactionTypeFor(order.status) === "Refund";
+    if (inPeriod(order.dateCreated)) {
+      entries.push({ order, rows: orderToMtrRows(refunded ? { ...order, status: "completed" } : order, opts) });
+    }
+    if (refunded && inPeriod(order.dateModified)) {
+      entries.push({ order, rows: orderToMtrRows(order, opts) });
+    }
+  }
 
   const out = [];
   const unreconciled = [];
-  for (const order of inRange) {
-    const rows = orderToMtrRows(order, { hsnByProductId, rateOverrides });
+  for (const { order, rows } of entries) {
     const invoiced = round2(rows.reduce((t, r) => t + Number(r["Invoice Amount"] || 0), 0));
-    // A refunded order is expected to total the negative of what was charged,
-    // and a cancelled one zero. Comparing against the unsigned total would
-    // report every refund in the month as broken.
-    const expected = round2(Number(order.total || 0) * signFor(transactionTypeFor(order.status)));
-    const check = {
-      reconciles: Math.abs(invoiced - expected) <= 0.02,
-      difference: round2(invoiced - expected),
-    };
-    if (!check.reconciles) {
-      unreconciled.push({ order: order.number, difference: check.difference, total: Number(order.total || 0) });
+    // Each block is checked against what it should carry: a sale its total,
+    // a refund the negative of it, a cancellation nothing.
+    const expected = round2(Number(order.total || 0) * signFor(rows[0]?.["Transaction Type"] || "Shipment"));
+    if (Math.abs(invoiced - expected) > 0.02) {
+      unreconciled.push({ order: order.number, difference: round2(invoiced - expected), total: Number(order.total || 0) });
     }
     out.push(...rows);
   }
+  const inRange = [...new Set(entries.map((e) => e.order))];
 
   const sum = (col) => round2(out.reduce((s, r) => s + (Number(r[col]) || 0), 0));
   const byType = (t) => out.filter((r) => r["Transaction Type"] === t).length;
