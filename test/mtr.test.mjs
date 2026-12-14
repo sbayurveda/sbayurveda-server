@@ -485,3 +485,28 @@ describe("refunds subtract and cancellations count for nothing", () => {
     assert.equal(rows.reduce((t, r) => t + paise(r["Invoice Amount"]), 0), paise(-1366));
   });
 });
+
+describe("sales and credit notes are totalled separately", () => {
+  const sale = (over = {}) => order({
+    total: "728.00", dateCreated: "2026-08-14T10:00:00", dateModified: "2026-08-15T10:00:00",
+    shippingTotal: 54, shippingTax: 0, feeLines: [{ name: "Cash on Delivery Fee", total: 36 }],
+    lineItems: [{ productId: 101, name: "Churna", sku: "A1", qty: 2, total: 638, totalTax: 0 }],
+    ...over,
+  });
+
+  test("sales, credit notes and cancellations each have their own figures", () => {
+    const { summary } = buildMtr([
+      sale({ id: 1, number: "1" }),
+      sale({ id: 2, number: "2", status: "refunded" }),
+      sale({ id: 3, number: "3", status: "cancelled" }),
+    ], { from: "2026-08-01", to: "2026-08-31" });
+    assert.equal(summary.sales.orders, 2, "the refunded order was sold first");
+    assert.equal(paise(summary.sales.invoiceTotal), paise(1456));
+    assert.equal(summary.creditNotes.orders, 1);
+    assert.equal(paise(summary.creditNotes.invoiceTotal), paise(-728));
+    assert.equal(summary.cancelledOrders, 1);
+    assert.equal(paise(summary.sales.invoiceTotal + summary.creditNotes.invoiceTotal), paise(summary.invoiceTotal),
+      "sales plus credit notes is the net");
+    assert.equal(paise(summary.sales.taxableValue + summary.sales.totalTax), paise(summary.sales.invoiceTotal));
+  });
+});

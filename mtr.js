@@ -379,8 +379,25 @@ export function buildMtr(orders, { from, to, hsnByProductId = {}, rateOverrides 
   }
   const inRange = [...new Set(entries.map((e) => e.order))];
 
-  const sum = (col) => round2(out.reduce((s, r) => s + (Number(r[col]) || 0), 0));
+  const sum = (col, rows = out) => round2(rows.reduce((s, r) => s + (Number(r[col]) || 0), 0));
   const byType = (t) => out.filter((r) => r["Transaction Type"] === t).length;
+
+  // Sales and credit notes are separate documents in a GST return and an
+  // accountant totals them separately, so each gets its own figures rather
+  // than only the net. Refund figures are negative, as in the file.
+  const block = (type) => {
+    const rows = out.filter((r) => r["Transaction Type"] === type);
+    return {
+      orders: new Set(rows.map((r) => r["Order Id"])).size,
+      lines: rows.length,
+      invoiceTotal: sum("Invoice Amount", rows),
+      taxableValue: sum("Tax Exclusive Gross", rows),
+      totalTax: sum("Total Tax Amount", rows),
+      cgst: round2(sum("Cgst Tax", rows) + sum("Shipping Cgst Tax", rows)),
+      sgst: round2(sum("Sgst Tax", rows) + sum("Shipping Sgst Tax", rows)),
+      igst: round2(sum("Igst Tax", rows) + sum("Shipping Igst Tax", rows)),
+    };
+  };
 
   return {
     rows: out,
@@ -399,6 +416,9 @@ export function buildMtr(orders, { from, to, hsnByProductId = {}, rateOverrides 
       cgst: sum("Cgst Tax") + sum("Shipping Cgst Tax"),
       sgst: sum("Sgst Tax") + sum("Shipping Sgst Tax"),
       igst: sum("Igst Tax") + sum("Shipping Igst Tax"),
+      sales: block("Shipment"),
+      creditNotes: block("Refund"),
+      cancelledOrders: new Set(out.filter((r) => r["Transaction Type"] === "Cancel").map((r) => r["Order Id"])).size,
     },
     unreconciled,
   };
