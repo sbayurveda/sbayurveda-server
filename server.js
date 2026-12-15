@@ -13,11 +13,15 @@ import {
   fetchOrdersInRange,
   ALLOWED_ORDER_STATUSES,
   setOrderInvoiceNo,
+  getAdminOrder,
 } from "./woocommerce.js";
+import {
+  shiprocketConfigured, parseParcel, courierRates, bookShipment, shipmentLabel, enqueueUpdate,
+} from "./shiprocket.js";
 import { computeAnalytics } from "./analytics.js";
 import {
   startStore, storeStatus, syncAll, allProducts, allOrders, upsertProduct, upsertOrder,
-  removeProducts,
+  removeProducts, getProduct,
 } from "./store.js";
 import {
   buildCustomers, customerSummary, codRisks, filterCustomers, statesPresent, phoneKey,
@@ -1778,6 +1782,79 @@ app.get("/api/order/:id", orderLookupLimiter, async (req, res) => {
   } catch (err) {
     console.error("get-order error:", err.message);
     res.status(404).json({ error: "Order not found" });
+  }
+});
+
+// --- Shiprocket --------------------------------------------------------------
+
+const courierOrders = {
+  load: getAdminOrder,
+  save: async (id, changes) => {
+    const order = await updateWooOrder(id, changes);
+    upsertOrder(order);
+    return order;
+  },
+  note: (id, text) => addWooOrderNote(id, text),
+};
+
+function courierError(res, label, err) {
+  const status = err.status || 502;
+  if (status >= 500) console.error(`${label} error:`, err.message);
+  // Only our own messages carry a status; anything else may hold internals.
+  res.status(status).json({ error: err.status ? err.message : "Could not reach WooCommerce. Please try again." });
+}
+
+app.get("/api/admin/courier/status", adminDataLimiter, requireAdmin, (req, res) => {
+  res.json({
+    success: true,
+    connected: shiprocketConfigured(),
+    updatesConnected: Boolean(process.env.SHIPROCKET_WEBHOOK_TOKEN),
+  });
+});
+
+app.post("/api/admin/orders/:id/courier/rates", adminDataLimiter, requireAdmin, async (req, res) => {
+  try {
+    const parcel = parseParcel(req.body);
+    res.json({ success: true, couriers: await courierRates(await getAdminOrder(req.params.id), parcel) });
+  } catch (err) {
+    courierError(res, "courier-rates", err);
+  }
+});
+
+// Spends money from the Shiprocket wallet.
+app.post("/api/admin/orders/:id/courier/book", adminWriteLimiter, requireAdmin, async (req, res) => {
+  try {
+    const result = await bookShipment(req.params.id, req.body, req.body?.courierId, {
+      wc: courierOrders,
+      hsnFor: (productId) => getProduct(productId)?.hsn || "",
+    });
+    console.log(`shiprocket: order ${result.order.number} booked, ${result.courier} ${result.awb}`);
+    res.json({ success: true, ...result });
+  } catch (err) {
+    courierError(res, "courier-book", err);
+  }
+});
+
+app.post("/api/admin/orders/:id/courier/label", adminDataLimiter, requireAdmin, async (req, res) => {
+  try {
+    res.json({ success: true, url: await shipmentLabel(await getAdminOrder(req.params.id)) });
+  } catch (err) {
+    courierError(res, "courier-label", err);
+  }
+});
+
+// Shiprocket calls this on every tracking event. Their rules: the address may
+// not contain their name or "sr"/"kr", and the answer must be a plain 200, so
+// the update is acknowledged first and retried on our side if it fails.
+app.post("/api/courier/updates", (req, res) => {
+  const secret = process.env.SHIPROCKET_WEBHOOK_TOKEN;
+  if (!secret) return res.status(503).json({ error: "Not configured" });
+  if (!timingSafeEqualStr(req.headers["x-api-key"], secret)) {
+    return res.status(401).json({ error: "Unauthorised" });
+  }
+  res.json({ ok: true });
+  if (req.body?.awb || req.body?.sr_order_id) {
+    enqueueUpdate(req.body, () => ({ orders: allOrders(), wc: courierOrders }));
   }
 });
 

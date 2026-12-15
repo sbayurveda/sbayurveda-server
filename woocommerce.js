@@ -270,6 +270,13 @@ function sumTaxByLabel(taxLines, needle) {
     .reduce((sum, t) => sum + Number(t.tax_total || 0) + Number(t.shipping_tax_total || 0), 0);
 }
 
+const SHIPROCKET_META_KEYS = {
+  orderId: "_sba_sr_order_id",
+  shipmentId: "_sba_sr_shipment_id",
+  reference: "_sba_sr_reference",
+  status: "_sba_sr_status",
+};
+
 export function mapAdminOrder(order) {
   const lineItems = (order.line_items || []).map((li) => ({
     id: li.id,
@@ -366,7 +373,21 @@ export function mapAdminOrder(order) {
     carrierName: metaValue(order.meta_data, "ywot_carrier_name") || "",
     pickUpDate: metaValue(order.meta_data, "ywot_pick_up_date") || "",
     pickedUp: metaValue(order.meta_data, "ywot_picked_up") === "yes",
+
+    // Set when the parcel was booked through Shiprocket. `reference` is the id
+    // we gave them, kept because they never accept the same one twice.
+    shiprocket: {
+      orderId: String(metaValue(order.meta_data, SHIPROCKET_META_KEYS.orderId) || ""),
+      shipmentId: String(metaValue(order.meta_data, SHIPROCKET_META_KEYS.shipmentId) || ""),
+      reference: String(metaValue(order.meta_data, SHIPROCKET_META_KEYS.reference) || ""),
+      status: String(metaValue(order.meta_data, SHIPROCKET_META_KEYS.status) || ""),
+    },
   };
+}
+
+// One order, read live, in the same shape the dashboard uses.
+export async function getAdminOrder(orderId) {
+  return mapAdminOrder(await wcFetch(`/orders/${Number(orderId)}`));
 }
 
 export async function listWooOrders({
@@ -454,7 +475,7 @@ function addressPayload(input) {
   return out;
 }
 
-export async function updateWooOrder(orderId, { status, tracking, markPaid, billing, shipping } = {}) {
+export async function updateWooOrder(orderId, { status, tracking, markPaid, billing, shipping, shiprocket } = {}) {
   const payload = {};
 
   // A delivery address is wrong often enough — a missed flat number, a wrong
@@ -502,6 +523,15 @@ export async function updateWooOrder(orderId, { status, tracking, markPaid, bill
             : String(tracking[field] ?? "").slice(0, 500),
       }));
     if (meta.length) payload.meta_data = meta;
+  }
+
+  // Written only by the Shiprocket integration; the dashboard's own edit route
+  // does not pass it through.
+  if (shiprocket && typeof shiprocket === "object") {
+    const meta = Object.entries(SHIPROCKET_META_KEYS)
+      .filter(([field]) => shiprocket[field] !== undefined)
+      .map(([field, key]) => ({ key, value: String(shiprocket[field] ?? "").slice(0, 100) }));
+    if (meta.length) payload.meta_data = [...(payload.meta_data || []), ...meta];
   }
 
   if (!Object.keys(payload).length) throw new Error("Nothing to update");
