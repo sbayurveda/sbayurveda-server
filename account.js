@@ -4,15 +4,10 @@
 // theirs, and the orders that go with it. Everything is kept on the orders in
 // WooCommerce, so there is nothing here to lose or to fall out of step.
 //
-// The care is all in which orders that is. The number typed at checkout may be
-// a friend's who is only receiving the parcel, and an email may be mistyped, so
-// matching contact details alone never shows an order to anyone. It takes one
-// of:
-//   - the code for that very order was entered on that phone (COD);
-//   - it was placed while signed in with that number or email;
-//   - its order number was given after signing in, which only the buyer has.
-// One order proved also brings in the others with both the same phone and the
-// same email, so a regular customer is asked once and not for every order.
+// Signing in takes a code sent to that number or address, and every order under
+// it is then shown. Whoever holds it already gets those orders' SMS and emails,
+// so this tells them nothing new. Someone ordering for another person can give
+// their own number at checkout, and the order is filed under that one.
 
 import crypto from "crypto";
 import { smsConfigured, mobile } from "./sms.js";
@@ -76,50 +71,12 @@ export function setSession(req, res, session) {
 
 const phoneOf = (o) => mobile(o.billing?.phone);
 const emailOf = (o) => emailAddress(o.billing?.email);
-const pairOf = (o) => (phoneOf(o) && emailOf(o) ? `${phoneOf(o)}|${emailOf(o)}` : "");
 const HIDDEN = ["checkout-draft", "auto-draft", "trash"];
 
-function proved(o, { phone, email }) {
-  if (phone && (o.owner?.phone === phone || (o.phoneVerified === "yes" && phoneOf(o) === phone))) return true;
-  return Boolean(email) && o.owner?.email === email;
-}
+const isTheirs = (o, { phone, email }) => Boolean((phone && phoneOf(o) === phone) || (email && emailOf(o) === email));
 
-const matches = (o, { phone, email }) => Boolean((phone && phoneOf(o) === phone) || (email && emailOf(o) === email));
-
-/** `{ mine, unlinked }`: orders to show, and ones that need their number given. */
-export function ordersFor(orders, session) {
-  const live = orders.filter((o) => !HIDDEN.includes(o.status));
-  const base = live.filter((o) => proved(o, session));
-  const pairs = new Set(base.map(pairOf).filter(Boolean));
-  const mine = live.filter((o) => proved(o, session) || pairs.has(pairOf(o)));
-  const shown = new Set(mine);
-  return { mine, unlinked: live.filter((o) => !shown.has(o) && matches(o, session)) };
-}
-
-/** The proof to store on an order for this session, or null if it isn't theirs. */
-export function ownerMark(order, session) {
-  if (!session) return null;
-  const mark = { ...(order.owner || {}) };
-  if (session.phone && phoneOf(order) === session.phone) mark.phone = session.phone;
-  else if (session.email && emailOf(order) === session.email) mark.email = session.email;
-  else return null;
-  return mark;
-}
-
-// Order numbers run in sequence, so guessing has to be made hopeless.
-const misses = new Map(); // identity -> { count, since }
-const MAX_MISSES = 10;
-const keyOf = (s) => s.phone || s.email;
-
-export function mayClaim(session, now = Date.now()) {
-  const m = misses.get(keyOf(session));
-  return !m || now - m.since > DAY_MS || m.count < MAX_MISSES;
-}
-export function countMiss(session, now = Date.now()) {
-  const m = misses.get(keyOf(session));
-  if (!m || now - m.since > DAY_MS) misses.set(keyOf(session), { count: 1, since: now });
-  else m.count += 1;
-}
+export const ordersFor = (orders, session) =>
+  orders.filter((o) => !HIDDEN.includes(o.status) && isTheirs(o, session));
 
 // --- what the customer sees --------------------------------------------------
 
@@ -161,7 +118,7 @@ const MAX_ORDERS = 50;
 const MAX_ADDRESSES = 3;
 
 export function accountView(orders, session) {
-  const { mine, unlinked } = ordersFor(orders, session);
+  const mine = ordersFor(orders, session);
   mine.sort((a, b) => String(b.dateCreated).localeCompare(String(a.dateCreated)));
 
   const addresses = new Map();
@@ -178,11 +135,5 @@ export function accountView(orders, session) {
     email: session.email || (mine[0] ? emailOf(mine[0]) : ""),
     orders: mine.slice(0, MAX_ORDERS).map(orderView),
     addresses: [...addresses.values()],
-    unlinked: unlinked.length,
   };
-}
-
-// Test seam.
-export function _reset() {
-  misses.clear();
 }

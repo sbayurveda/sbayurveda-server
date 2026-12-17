@@ -13,7 +13,6 @@ import {
   fetchOrdersInRange,
   ALLOWED_ORDER_STATUSES,
   setOrderInvoiceNo,
-  OWNER_KEY,
   getAdminOrder,
 } from "./woocommerce.js";
 import {
@@ -25,7 +24,7 @@ import {
 import { requestOtp, liveOtp, checkOtp } from "./codOtp.js";
 import { createPayLinks, payLinksOn, payLinkReport, parseSmsCode, openedLink } from "./payLink.js";
 import {
-  loginOn, emailLoginOn, sessionOf, setSession, accountView, ordersFor, ownerMark, mayClaim, countMiss,
+  loginOn, emailLoginOn, sessionOf, setSession, accountView,
 } from "./account.js";
 import { destination, sendLoginOtp, checkLoginOtp } from "./loginOtp.js";
 import { computeAnalytics } from "./analytics.js";
@@ -240,7 +239,6 @@ async function ensureOrderForPayment({ razorpayOrderId, razorpayPaymentId, fallb
         { key: "razorpay_order_id", value: razorpayOrderId },
         { key: "razorpay_payment_id", value: razorpayPaymentId },
         ...(incomplete ? [{ key: "_sba_needs_review", value: "yes" }] : []),
-        ...ownerMeta(record?.owner),
       ],
     });
     showInAccount(order.id);
@@ -1624,14 +1622,6 @@ function withAccountPhone(customer) {
 }
 const buyerPhone = (customer) => customer?.accountPhone || customer?.phone;
 
-// Proof to store with an order placed while signed in.
-function ownerAtCheckout(req, customer) {
-  return ownerMark({ billing: { phone: buyerPhone(customer), email: customer?.email } }, sessionOf(req));
-}
-function ownerMeta(owner) {
-  return owner ? [{ key: OWNER_KEY, value: JSON.stringify(owner) }] : [];
-}
-
 // The local copy of the order book is refreshed every ten minutes; someone who
 // has just ordered looks straight away.
 function showInAccount(orderId) {
@@ -1654,18 +1644,6 @@ const loginLimiter = createRateLimiter({
 function accountError(res, label, err) {
   if (!err.status) console.error(`${label} error:`, err.message);
   res.status(err.status || 502).json({ error: err.status ? err.message : "Something went wrong. Please try again." });
-}
-
-// Marks one order as this customer's. Null when the number and the contact
-// details don't belong together, or there is no such order.
-async function claimOrder(session, number) {
-  const n = String(number || "").replace(/\D/g, "").slice(0, 10);
-  const order = n && allOrders().find((o) => String(o.number) === n);
-  const owner = order && ownerMark(order, session);
-  if (!owner) return null;
-  const { mine } = ordersFor(allOrders(), session);
-  if (mine.includes(order)) return order;
-  return liveOrders.save(order.id, { owner });
 }
 
 app.use("/api/account", (req, res, next) => {
@@ -1698,31 +1676,10 @@ app.post("/api/account/otp", loginLimiter, async (req, res) => {
 app.post("/api/account/verify", loginLimiter, async (req, res) => {
   try {
     const session = checkLoginOtp(req.body?.id, req.body?.code);
-    // Orders this very browser placed: it already holds their numbers, so the
-    // customer need not type them.
-    const known = Array.isArray(req.body?.orders) ? req.body.orders.slice(0, 5) : [];
-    for (const number of known) {
-      await claimOrder(session, number).catch((err) => console.error(`account: could not link order ${number}: ${err.message}`));
-    }
     setSession(req, res, session);
     res.json({ on: true, emailOn: emailLoginOn(), ...accountView(allOrders(), session) });
   } catch (err) {
     accountError(res, "account-verify", err);
-  }
-});
-
-app.post("/api/account/claim", loginLimiter, async (req, res) => {
-  try {
-    const session = sessionOf(req);
-    if (!session) return res.status(401).json({ error: "Please sign in again." });
-    if (!mayClaim(session)) return res.status(429).json({ error: "Too many wrong order numbers. Please try again tomorrow, or call us." });
-    if (!(await claimOrder(session, req.body?.orderNumber))) {
-      countMiss(session);
-      return res.status(404).json({ error: "That order number doesn't match. Please check it and try again." });
-    }
-    res.json({ on: true, emailOn: emailLoginOn(), ...accountView(allOrders(), session) });
-  } catch (err) {
-    accountError(res, "account-claim", err);
   }
 });
 
@@ -1771,7 +1728,7 @@ app.post("/api/create-payment", orderCreationLimiter, async (req, res) => {
     quoteCache.set(razorpayOrder.id, quote);
     // Written to disk before the customer leaves for their UPI app, so the
     // webhook can finish the order even if they never come back.
-    savePending(razorpayOrder.id, { quote, customer, attribution, owner: ownerAtCheckout(req, customer) });
+    savePending(razorpayOrder.id, { quote, customer, attribution });
 
     res.json({
       razorpayOrderId: razorpayOrder.id,
@@ -1935,7 +1892,6 @@ app.post("/api/cod-order", orderCreationLimiter, async (req, res) => {
       metaData: [
         { key: "cod_fee", value: String(codRules().fee) },
         ...(phoneCheck ? [{ key: "_sba_phone_verified", value: phoneVerified ? "yes" : "no" }] : []),
-        ...ownerMeta(ownerAtCheckout(req, customer)),
       ],
     });
 

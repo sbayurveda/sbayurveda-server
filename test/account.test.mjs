@@ -140,11 +140,11 @@ const lastCode = (via) => (via === "sms"
   : /Subject: (\d{6})/.exec(mails.at(-1).data)[1]);
 
 // Limits are per number, so every sign-in in a test uses a fresh server-side id.
-async function signIn(to, extra = {}) {
+async function signIn(to) {
   const jar = {};
   const sent = await call("/api/account/otp", { to });
   assert.equal(sent.status, 200, sent.error);
-  const view = await call("/api/account/verify", { id: sent.id, code: lastCode(sent.via), ...extra }, { jar });
+  const view = await call("/api/account/verify", { id: sent.id, code: lastCode(sent.via) }, { jar });
   assert.equal(view.status, 200, view.error);
   return { jar, view };
 }
@@ -154,7 +154,7 @@ const newPhone = () => String(spare++);
 const synced = (o) => until(async () => {
   const jar = { cookie: `sba_session=${makeToken({ phone: o.billing.phone })}` };
   const v = await call("/api/account", undefined, { jar });
-  return v.unlinked + v.orders.length > 0;
+  return v.orders.length > 0;
 });
 const ids = (view) => view.orders.map((o) => o.id);
 
@@ -173,42 +173,16 @@ beforeEach(() => { smtpMode = "ok"; _reset(); });
 describe("whose order is it", () => {
   const o = (n, phone, email, extra = {}) => ({ id: n, number: String(n), status: "processing", dateCreated: `2026-12-${n}`, billing: { phone, email }, lineItems: [], ...extra });
 
-  test("a matching number alone shows nothing but a count", () => {
-    const r = ordersFor([o(10, FRIEND, MAIL)], { phone: FRIEND });
-    assert.equal(r.mine.length, 0);
-    assert.equal(r.unlinked.length, 1);
-    const view = accountView([o(10, FRIEND, MAIL)], { phone: FRIEND });
-    assert.deepEqual([view.orders, view.addresses, view.email, view.unlinked], [[], [], "", 1]);
-    assert.ok(!JSON.stringify(view).includes("me@"));
-  });
+  const ids = (list, session) => ordersFor(list, session).map((x) => x.id);
 
-  test("a COD order confirmed with its code belongs to that number", () => {
-    assert.equal(ordersFor([o(10, ME, MAIL, { phoneVerified: "yes" })], { phone: ME }).mine.length, 1);
-    assert.equal(ordersFor([o(10, ME, MAIL, { phoneVerified: "no" })], { phone: ME }).mine.length, 0);
-    assert.equal(ordersFor([o(10, ME, MAIL, { phoneVerified: "yes" })], { email: MAIL }).mine.length, 0, "the phone proves nothing about the email");
-  });
-
-  test("one proved order brings in those with the same phone and email, and no others", () => {
-    const list = [
-      o(10, ME, MAIL, { owner: { phone: ME } }),
-      o(11, ME, MAIL.toUpperCase()),
-      o(12, ME, "someone@example.com"),
-      o(13, OTHER, MAIL),
-      o(14, `+91 ${ME}`, MAIL),
-    ];
-    const r = ordersFor(list, { phone: ME });
-    assert.deepEqual(r.mine.map((x) => x.id), [10, 11, 14]);
-    assert.deepEqual(r.unlinked.map((x) => x.id), [12]);
-  });
-
-  test("orders with no email are never joined together by that", () => {
-    const r = ordersFor([o(10, ME, "", { owner: { phone: ME } }), o(11, ME, "")], { phone: ME });
-    assert.deepEqual(r.mine.map((x) => x.id), [10]);
+  test("all orders under the number, however it was written, and no others", () => {
+    const list = [o(10, ME, MAIL), o(11, `+91 ${ME}`, "x@example.com"), o(12, OTHER, MAIL), o(13, ME, MAIL, { status: "trash" })];
+    assert.deepEqual(ids(list, { phone: ME, email: "" }), [10, 11]);
+    assert.deepEqual(ids(list, { phone: "", email: MAIL }), [10, 12]);
   });
 
   test("an empty session matches nothing", () => {
-    const r = ordersFor([o(10, "", "", { phoneVerified: "yes" })], { phone: "", email: "" });
-    assert.equal(r.mine.length + r.unlinked.length, 0);
+    assert.deepEqual(ids([o(10, "", "")], { phone: "", email: "" }), []);
   });
 });
 
@@ -276,7 +250,7 @@ describe("the code", () => {
 describe("signing in", () => {
   test("a new number gets an empty account; the cookie is locked down", async () => {
     const { jar, view } = await signIn(newPhone());
-    assert.deepEqual([view.signedIn, view.orders.length, view.unlinked], [true, 0, 0]);
+    assert.deepEqual([view.signedIn, view.orders.length], [true, 0]);
     assert.match(jar.raw, /HttpOnly; SameSite=Lax/);
     assert.match(jar.raw, /Max-Age=7776000/);
     const again = await call("/api/account", undefined, { jar });
@@ -304,56 +278,27 @@ describe("signing in", () => {
     assert.deepEqual(view.orders[0].items, [{ productId: 1, name: "Chyawanprash", qty: 2, total: 900 }]);
   });
 
-  test("someone else's order needs its number, and then stays", async () => {
+  test("old orders, paid online or never confirmed, show at once too; nobody else's do", async () => {
     const phone = newPhone();
-    const o = addOrder({ phone });
-    const theirs = addOrder({ phone: newPhone(), email: "x@example.com" });
-    await synced(o); await synced(theirs);
-    const { jar, view } = await signIn(phone);
-    assert.deepEqual([ids(view), view.unlinked], [[], 1]);
-    assert.ok(!JSON.stringify(view).includes("House 12"));
-    const wrong = await call("/api/account/claim", { orderNumber: theirs.number }, { jar });
-    const none = await call("/api/account/claim", { orderNumber: "999999" }, { jar });
-    assert.equal(wrong.status, 404);
-    assert.equal(wrong.error, none.error, "a real order number looks like a made-up one");
-    assert.equal(meta(theirs, "_sba_owner"), undefined);
-    const ok = await call("/api/account/claim", { orderNumber: `#${o.number}` }, { jar });
-    assert.deepEqual(ids(ok), [o.number]);
-    assert.deepEqual(JSON.parse(meta(o, "_sba_owner")), { phone });
+    const a = addOrder({ phone });
+    const theirs = addOrder({ phone: newPhone(), email: "x@example.com", address: "Secret House" });
+    await synced(a); await synced(theirs);
+    const { view } = await signIn(phone);
+    assert.deepEqual(ids(view), [a.number]);
+    assert.ok(!JSON.stringify(view).includes("Secret House"));
   });
 
-  test("guessing order numbers is stopped", async () => {
-    const { jar } = await signIn(newPhone());
-    for (let i = 0; i < 10; i += 1) assert.equal((await call("/api/account/claim", { orderNumber: String(500 + i) }, { jar })).status, 404);
-    assert.equal((await call("/api/account/claim", { orderNumber: "600" }, { jar })).status, 429);
-  });
-
-  test("orders this browser placed are linked without typing", async () => {
-    const phone = newPhone();
-    const o = addOrder({ phone });
-    const theirs = addOrder({ phone: newPhone(), email: "y@example.com" });
-    await synced(o); await synced(theirs);
-    const { view } = await signIn(phone, { orders: [o.number, theirs.number] });
-    assert.deepEqual(ids(view), [o.number]);
-  });
-
-  test("by email: the first time needs an order number, later only the code", async () => {
+  test("by email, the same orders open with the phone filled in", async () => {
     const email = "first@example.com";
     const phone = newPhone();
-    const o = addOrder({ phone, email, verified: true });
+    const o = addOrder({ phone, email });
     await synced(o);
-    const { jar, view } = await signIn(email);
-    assert.deepEqual([ids(view), view.unlinked], [[], 1]);
-    await call("/api/account/claim", { orderNumber: o.number }, { jar });
-    const later = { cookie: `sba_session=${makeToken({ email })}` };
-    const back = await call("/api/account", undefined, { jar: later });
-    assert.deepEqual(ids(back), [o.number]);
-    assert.equal(back.phone, phone);
-    assert.equal(back.phoneProved, false);
+    const { view } = await signIn(email);
+    assert.deepEqual(ids(view), [o.number]);
+    assert.deepEqual([view.phone, view.phoneProved], [phone, false]);
   });
 
-  test("not without signing in, and not from another website", async () => {
-    assert.equal((await call("/api/account/claim", { orderNumber: "1" })).status, 401);
+  test("not from another website", async () => {
     const res = await fetch(`http://127.0.0.1:${ON}/api/account`, { headers: { Origin: "https://evil.example" } });
     assert.equal(res.headers.get("access-control-allow-origin"), null);
   });
@@ -381,7 +326,7 @@ describe("ordering for someone else", () => {
     assert.ok(await until(async () => { view = await call("/api/account", undefined, { jar }); return view.orders.length === 1; }));
     assert.equal(view.addresses[0].phone, door);
     const friend = await call("/api/account", undefined, { jar: { cookie: `sba_session=${makeToken({ phone: door })}` } });
-    assert.deepEqual([friend.orders.length, friend.unlinked], [0, 0], "the receiver learns nothing");
+    assert.equal(friend.orders.length, 0, "the receiver learns nothing");
   });
 
   test("no tick, no sign-in; and nobody signed in is replaced", async () => {
@@ -417,7 +362,8 @@ describe("ordering for someone else", () => {
     const sig = crypto.createHmac("sha256", "x").update(`${pay.razorpayOrderId}|pay_1`).digest("hex");
     const done = await call("/api/verify-payment", { razorpay_order_id: pay.razorpayOrderId, razorpay_payment_id: "pay_1", razorpay_signature: sig, customer: c, items });
     assert.equal(done.status, 200, done.error);
-    assert.deepEqual(JSON.parse(meta(orders.get(done.orderId), "_sba_owner")), { phone: mine });
+    assert.equal(orders.get(done.orderId).billing.phone, mine);
+    assert.ok(await until(async () => (await call("/api/account", undefined, { jar })).orders.length === 1));
   });
 });
 

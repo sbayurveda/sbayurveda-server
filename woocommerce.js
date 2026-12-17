@@ -290,9 +290,6 @@ const SHIPROCKET_META_KEYS = {
 // keeps it on the shipping address too, but only in newer versions.
 const DELIVERY_PHONE_KEY = "_sba_delivery_phone";
 
-// Who has proved this order is theirs: { phone, email }. See account.js.
-export const OWNER_KEY = "_sba_owner";
-
 // Which messages this customer has already had, e.g. "confirmed,shipped".
 const SMS_SENT_KEY = "_sba_sms_sent";
 
@@ -359,7 +356,6 @@ export function mapAdminOrder(order) {
     },
     // Set only when the parcel goes to someone other than the buyer.
     deliveryPhone: metaValue(order.meta_data, DELIVERY_PHONE_KEY) || "",
-    owner: jsonMeta(order.meta_data, OWNER_KEY),
     customerNote: order.customer_note || "",
 
     lineItems,
@@ -522,7 +518,7 @@ function addressPayload(input) {
   return out;
 }
 
-export async function updateWooOrder(orderId, { status, tracking, markPaid, billing, shipping, shiprocket, smsSent, payment, payLink, payIssue, owner } = {}) {
+export async function updateWooOrder(orderId, { status, tracking, markPaid, billing, shipping, shiprocket, smsSent, payment, payLink, payIssue } = {}) {
   const payload = {};
 
   // A delivery address is wrong often enough — a missed flat number, a wrong
@@ -583,10 +579,6 @@ export async function updateWooOrder(orderId, { status, tracking, markPaid, bill
 
   if (Array.isArray(smsSent)) {
     payload.meta_data = [...(payload.meta_data || []), { key: SMS_SENT_KEY, value: smsSent.join(",") }];
-  }
-
-  if (owner) {
-    payload.meta_data = [...(payload.meta_data || []), { key: OWNER_KEY, value: JSON.stringify(owner) }];
   }
 
   if (payLink) {
