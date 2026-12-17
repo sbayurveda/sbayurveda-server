@@ -277,6 +277,9 @@ const SHIPROCKET_META_KEYS = {
   status: "_sba_sr_status",
 };
 
+// Which messages this customer has already had, e.g. "confirmed,shipped".
+const SMS_SENT_KEY = "_sba_sms_sent";
+
 export function mapAdminOrder(order) {
   const lineItems = (order.line_items || []).map((li) => ({
     id: li.id,
@@ -364,6 +367,10 @@ export function mapAdminOrder(order) {
     // Set when an order had to be rebuilt from the payment alone, so the
     // dashboard can surface it as needing attention.
     needsReview: metaValue(order.meta_data, "_sba_needs_review") === "yes",
+
+    // "yes" or "no" on COD orders placed while the phone check was on, else "".
+    phoneVerified: String(metaValue(order.meta_data, "_sba_phone_verified") || ""),
+    smsSent: String(metaValue(order.meta_data, SMS_SENT_KEY) || "").split(",").filter(Boolean),
 
     trackingUrl: extractTrackingUrl(order.meta_data),
     trackingCode:
@@ -475,7 +482,7 @@ function addressPayload(input) {
   return out;
 }
 
-export async function updateWooOrder(orderId, { status, tracking, markPaid, billing, shipping, shiprocket } = {}) {
+export async function updateWooOrder(orderId, { status, tracking, markPaid, billing, shipping, shiprocket, smsSent } = {}) {
   const payload = {};
 
   // A delivery address is wrong often enough — a missed flat number, a wrong
@@ -532,6 +539,10 @@ export async function updateWooOrder(orderId, { status, tracking, markPaid, bill
       .filter(([field]) => shiprocket[field] !== undefined)
       .map(([field, key]) => ({ key, value: String(shiprocket[field] ?? "").slice(0, 100) }));
     if (meta.length) payload.meta_data = [...(payload.meta_data || []), ...meta];
+  }
+
+  if (Array.isArray(smsSent)) {
+    payload.meta_data = [...(payload.meta_data || []), { key: SMS_SENT_KEY, value: smsSent.join(",") }];
   }
 
   if (!Object.keys(payload).length) throw new Error("Nothing to update");

@@ -18,6 +18,10 @@ import {
 import {
   shiprocketConfigured, parseParcel, courierRates, bookShipment, shipmentLabel, enqueueUpdate,
 } from "./shiprocket.js";
+import {
+  smsConfigured, codOtpOn, orderSmsOn, sendSms, orderSms, delayedSms, outboundIps,
+} from "./sms.js";
+import { requestOtp, liveOtp, checkOtp } from "./codOtp.js";
 import { computeAnalytics } from "./analytics.js";
 import {
   startStore, storeStatus, syncAll, allProducts, allOrders, upsertProduct, upsertOrder,
@@ -254,6 +258,8 @@ async function ensureOrderForPayment({ razorpayOrderId, razorpayPaymentId, fallb
       console.error(
         `ORDER NEEDS REVIEW: created order ${order.number} from payment ${razorpayPaymentId} without an address`
       );
+    } else {
+      orderSms(order.id, "confirmed", liveOrders);
     }
 
     return order;
@@ -324,6 +330,13 @@ const orderCreationLimiter = createRateLimiter({
   windowMs: FIFTEEN_MIN,
   max: 40,
   message: "Too many attempts. Please wait a few minutes and try again.",
+});
+// Each of these can send a paid SMS to a number the caller typed. Going over
+// only means the order is placed with its phone unverified.
+const otpLimiter = createRateLimiter({
+  windowMs: FIFTEEN_MIN,
+  max: 20,
+  message: "Too many codes requested. Please wait a few minutes.",
 });
 
 // ---------------------------------------------------------------------------
@@ -713,6 +726,7 @@ app.patch("/api/admin/orders/:id", adminWriteLimiter, requireAdmin, async (req, 
 
     const order = await updateWooOrder(req.params.id, { status, tracking, markPaid, billing, shipping });
     upsertOrder(order);
+    if (status) orderSms(order.id, status, liveOrders);
     res.json({ success: true, order });
   } catch (err) {
     console.error("admin-order-update error:", err.message);
@@ -1673,11 +1687,55 @@ app.post("/api/verify-payment", orderCreationLimiter, async (req, res) => {
   }
 });
 
+// What a COD cart comes to, and whether it may be paid on delivery at all.
+async function quoteCod({ items, couponCode, phone }) {
+  const priced = await priceCartItems(items);
+  const coupon = couponCode ? validateCoupon(couponCode, priced.subtotal) : { valid: false, discount: 0 };
+  const discounted = Math.max(priced.subtotal - (coupon.valid ? coupon.discount : 0), 0);
+  const shippingFee = computeShippingFee(discounted);
+  const collectable = discounted + shippingFee;
+
+  // All three rules, checked here rather than trusted from the browser. The
+  // checkout hides the option; this is what stops an order being created.
+  const verdict = codAvailability({
+    collectable,
+    items: priced.items,
+    phone,
+    blockedProductIds: new Set(allProducts().filter((p) => p.codDisabled).map((p) => Number(p.id))),
+  });
+  return { priced, coupon, shippingFee, verdict, total: collectable + codRules().fee };
+}
+
+// Texts the customer a code before a COD order. `required: false` tells the
+// checkout to place the order straight away, which is also the answer to every
+// problem here: if the cart itself is at fault, the order call says so.
+app.post("/api/cod-otp", otpLimiter, async (req, res) => {
+  try {
+    const { items, couponCode, phone, id } = req.body || {};
+    if (!codOtpOn()) return res.json({ required: false });
+
+    let amount = liveOtp(id, phone)?.amount;
+    if (amount === undefined) {
+      if (!Array.isArray(items) || !items.length || items.length > MAX_CART_ITEMS) return res.json({ required: false });
+      const quote = await quoteCod({ items, couponCode, phone });
+      if (!quote.verdict.allowed) return res.json({ required: false });
+      amount = quote.total;
+    }
+    const otp = await requestOtp({ id, phone, amount });
+    res.json(otp ? { required: true, ...otp } : { required: false });
+  } catch (err) {
+    console.error("cod-otp error:", err.message);
+    res.json({ required: false });
+  }
+});
+
 // Cash on Delivery: no Razorpay involved, but still price from live data —
 // never trust a client-submitted total for the amount collected on delivery.
 app.post("/api/cod-order", orderCreationLimiter, async (req, res) => {
+  let otpRecord = null;
+  let phoneVerified = false;
   try {
-    const { items, customer, couponCode, attribution } = req.body;
+    const { items, customer, couponCode, attribution, otp } = req.body;
     if (!Array.isArray(items) || items.length === 0) {
       return res.status(400).json({ error: "Cart is empty" });
     }
@@ -1685,30 +1743,29 @@ app.post("/api/cod-order", orderCreationLimiter, async (req, res) => {
       return res.status(400).json({ error: "Too many items in cart" });
     }
 
-    let priced;
+    const phoneCheck = codOtpOn();
+    if (phoneCheck) {
+      const check = checkOtp(otp, customer?.phone);
+      if (!check.ok) return res.status(400).json({ error: check.error, code: check.code });
+      if (check.order) return res.json({ success: true, ...check.order });
+      phoneVerified = check.verified;
+      // Held until this attempt ends, so two taps can't place two orders.
+      if (check.record) {
+        otpRecord = check.record;
+        otpRecord.busy = true;
+      }
+    }
+
+    let quote;
     try {
-      priced = await priceCartItems(items);
+      quote = await quoteCod({ items, couponCode, phone: customer?.phone });
     } catch (priceErr) {
       return res.status(400).json({ error: priceErr.message });
     }
-    const coupon = couponCode ? validateCoupon(couponCode, priced.subtotal) : { valid: false, discount: 0 };
-    const discounted = Math.max(priced.subtotal - (coupon.valid ? coupon.discount : 0), 0);
-    const shippingFee = computeShippingFee(discounted);
-    const collectable = discounted + shippingFee;
-
-    // All three rules, checked here rather than trusted from the browser. The
-    // checkout hides the option; this is what stops an order being created.
-    const verdict = codAvailability({
-      collectable,
-      items: priced.items,
-      phone: customer?.phone,
-      blockedProductIds: new Set(allProducts().filter((p) => p.codDisabled).map((p) => Number(p.id))),
-    });
+    const { priced, coupon, shippingFee, verdict } = quote;
     if (!verdict.allowed) {
       return res.status(400).json({ error: verdict.reason });
     }
-
-    const total = collectable + codRules().fee;
 
     const order = await createWooOrder({
       pricedItems: priced,
@@ -1721,10 +1778,16 @@ app.post("/api/cod-order", orderCreationLimiter, async (req, res) => {
       codFee: codRules().fee,
       coupon,
       attribution,
-      metaData: [{ key: "cod_fee", value: String(codRules().fee) }],
+      metaData: [
+        { key: "cod_fee", value: String(codRules().fee) },
+        ...(phoneCheck ? [{ key: "_sba_phone_verified", value: phoneVerified ? "yes" : "no" }] : []),
+      ],
     });
 
-    res.json({ success: true, orderId: order.id, orderNumber: order.number, total: order.total });
+    const placed = { orderId: order.id, orderNumber: order.number, total: order.total };
+    if (otpRecord) otpRecord.order = placed;
+    orderSms(order.id, "confirmed", liveOrders);
+    res.json({ success: true, ...placed });
   } catch (err) {
     // A COD order has no second chance. An online payment that fails here is
     // still rescued by Razorpay's webhook, but nothing calls back for COD — if
@@ -1742,6 +1805,8 @@ app.post("/api/cod-order", orderCreationLimiter, async (req, res) => {
       `phone=${normalizePhone(req.body?.customer?.phone)} items=${JSON.stringify(req.body?.items)}: ${err.message}`
     );
     res.status(500).json({ error: "Could not place your order. Please try again." });
+  } finally {
+    if (otpRecord) otpRecord.busy = false;
   }
 });
 
@@ -1785,9 +1850,8 @@ app.get("/api/order/:id", orderLookupLimiter, async (req, res) => {
   }
 });
 
-// --- Shiprocket --------------------------------------------------------------
-
-const courierOrders = {
+// Orders read live and written back, for the courier and SMS code.
+const liveOrders = {
   load: getAdminOrder,
   save: async (id, changes) => {
     const order = await updateWooOrder(id, changes);
@@ -1795,6 +1859,48 @@ const courierOrders = {
     return order;
   },
   note: (id, text) => addWooOrderNote(id, text),
+};
+
+// --- SMS ---------------------------------------------------------------------
+
+app.get("/api/admin/sms/status", adminDataLimiter, requireAdmin, (req, res) => {
+  res.json({ success: true, configured: smsConfigured(), codOtp: codOtpOn(), orderUpdates: orderSmsOn() });
+});
+
+app.get("/api/admin/sms/server-ip", adminDataLimiter, requireAdmin, async (req, res) => {
+  const ips = await outboundIps();
+  if (!ips.v4 && !ips.v6) return res.status(502).json({ error: "Could not read the server's address. Please try again." });
+  res.json({ success: true, ...ips });
+});
+
+// One real SMS to a number the admin types, with the switches still off.
+app.post("/api/admin/sms/test", adminWriteLimiter, requireAdmin, async (req, res) => {
+  try {
+    const code = crypto.randomInt(100000, 1000000);
+    res.json({ success: true, requestId: await sendSms("codOtp", req.body?.phone, [code, 1]) });
+  } catch (err) {
+    res.status(err.status || 502).json({ error: err.message });
+  }
+});
+
+app.post("/api/admin/orders/:id/sms/delayed", adminWriteLimiter, requireAdmin, async (req, res) => {
+  try {
+    res.json({ success: true, order: await delayedSms(req.params.id, req.body?.days, liveOrders) });
+  } catch (err) {
+    console.error("sms-delayed error:", err.message);
+    res.status(err.status || 502).json({ error: err.status ? err.message : "Could not reach WooCommerce. Please try again." });
+  }
+});
+
+// --- Shiprocket --------------------------------------------------------------
+
+const courierOrders = {
+  ...liveOrders,
+  save: async (id, changes) => {
+    const order = await liveOrders.save(id, changes);
+    if (changes.status) orderSms(order.id, changes.status, liveOrders);
+    return order;
+  },
 };
 
 function courierError(res, label, err) {
