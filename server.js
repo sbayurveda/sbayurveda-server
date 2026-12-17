@@ -22,6 +22,7 @@ import {
   smsConfigured, codOtpOn, orderSmsOn, sendSms, orderSms, delayedSms, outboundIps,
 } from "./sms.js";
 import { requestOtp, liveOtp, checkOtp } from "./codOtp.js";
+import { createPayLinks, payLinksOn, payLinkReport } from "./payLink.js";
 import { computeAnalytics } from "./analytics.js";
 import {
   startStore, storeStatus, syncAll, allProducts, allOrders, upsertProduct, upsertOrder,
@@ -104,6 +105,8 @@ const razorpay = new Razorpay({
   key_id: process.env.RAZORPAY_KEY_ID,
   key_secret: process.env.RAZORPAY_KEY_SECRET,
 });
+// Only the tests set this, to keep them off the real Razorpay.
+if (process.env.RAZORPAY_BASE_URL) razorpay.api.rq.defaults.baseURL = process.env.RAZORPAY_BASE_URL;
 
 // In-memory cache of server-computed quotes, keyed by Razorpay order id, so
 // the payment-verification step never has to trust client-submitted prices —
@@ -487,12 +490,30 @@ app.post("/api/razorpay/webhook", async (req, res) => {
   const event = req.body?.event;
   const payment = req.body?.payload?.payment?.entity;
 
+  const linkId = event === "payment_link.paid" && req.body?.payload?.payment_link?.entity?.id;
+  if (linkId) {
+    try {
+      const result = await payLinks.confirm(linkId);
+      return res.json({ ok: true, ...(result ? { orderNumber: result.order?.number } : { ignored: event }) });
+    } catch (err) {
+      console.error(`webhook error: PAID LINK NOT APPLIED ${linkId}: ${err.message || err.error?.description}`);
+      return res.status(500).json({ error: "Could not record payment" });
+    }
+  }
+
   // Acknowledge anything we don't act on, so Razorpay doesn't keep retrying it.
   if (event !== "payment.captured" || !payment?.order_id) {
     return res.json({ ok: true, ignored: event || "unknown" });
   }
 
   try {
+    // No cart was saved for it, so it did not start at the checkout. It may
+    // have come through a payment link, whose order already exists.
+    if (!completedPayments.has(payment.order_id) && !inFlightPayments.has(payment.order_id) && !readRecord(payment.order_id)) {
+      const viaLink = await payLinks.confirmPayment(payment.id);
+      if (viaLink?.ignored) return res.json({ ok: true, ignored: "payment link made by hand" });
+      if (viaLink) return res.json({ ok: true, orderNumber: viaLink.order?.number });
+    }
     const { order, duplicate } = await ensureOrderForPayment({
       razorpayOrderId: payment.order_id,
       razorpayPaymentId: payment.id,
@@ -509,7 +530,7 @@ app.post("/api/razorpay/webhook", async (req, res) => {
     // exactly what a paid-but-unrecorded order needs.
     console.error(
       `webhook error: ORDER NOT RECORDED for razorpay_payment_id=${payment.id} ` +
-      `razorpay_order_id=${payment.order_id}: ${err.message}`
+      `razorpay_order_id=${payment.order_id}: ${err.message || err.error?.description}`
     );
     res.status(500).json({ error: "Could not record order" });
   }
@@ -636,7 +657,7 @@ app.post("/api/admin/recover-payments", adminWriteLimiter, requireAdmin, async (
       after: new Date(from * 1000).toISOString().slice(0, 19),
       before: new Date(to * 1000).toISOString().slice(0, 19),
     });
-    const booked = new Set(orders.map((o) => o.razorpayPaymentId).filter(Boolean));
+    const booked = new Set(orders.flatMap((o) => [o.razorpayPaymentId, o.payIssue?.paymentId]).filter(Boolean));
 
     const orphans = findOrphanedPayments({
       capturedPayments: captured,
@@ -726,6 +747,7 @@ app.patch("/api/admin/orders/:id", adminWriteLimiter, requireAdmin, async (req, 
 
     const order = await updateWooOrder(req.params.id, { status, tracking, markPaid, billing, shipping });
     upsertOrder(order);
+    payLinks.closeIfDone(order);
     if (status) orderSms(order.id, status, liveOrders);
     res.json({ success: true, order });
   } catch (err) {
@@ -1787,6 +1809,7 @@ app.post("/api/cod-order", orderCreationLimiter, async (req, res) => {
     const placed = { orderId: order.id, orderNumber: order.number, total: order.total };
     if (otpRecord) otpRecord.order = placed;
     orderSms(order.id, "confirmed", liveOrders);
+    payLinks.offer(order.id);
     res.json({ success: true, ...placed });
   } catch (err) {
     // A COD order has no second chance. An online payment that fails here is
@@ -1861,6 +1884,74 @@ const liveOrders = {
   note: (id, text) => addWooOrderNote(id, text),
 };
 
+// --- Paying a cash-on-delivery order online ----------------------------------
+
+const payLinks = createPayLinks({ razorpay, wc: liveOrders, siteUrl: process.env.SITE_URL || undefined });
+setInterval(() => payLinks.sweep(allOrders()), 10 * 60 * 1000).unref();
+
+// For the "order placed" page. Like the lookup above, an order number alone is
+// not enough. `available: false` simply means the offer isn't shown.
+app.post("/api/order/:id/pay-link", orderLookupLimiter, async (req, res) => {
+  try {
+    if (!payLinksOn()) return res.json({ available: false });
+    const order = await getAdminOrder(req.params.id);
+    const phone = normalizePhone(req.body?.phone);
+    if (phone.length !== 10 || phone !== normalizePhone(order.billing?.phone)) return res.json({ available: false });
+    const { url, amount, saving } = await payLinks.linkFor(order.id);
+    res.json({ available: true, url, amount, saving });
+  } catch (err) {
+    if (err.status !== 409) console.error("pay-link error:", err.message);
+    res.json({ available: false });
+  }
+});
+
+// Razorpay sends the customer back to the site with the link's id. It is only a
+// hint to look: whether it was paid is read from Razorpay.
+app.post("/api/pay-link/confirm", orderLookupLimiter, async (req, res) => {
+  const id = String(req.body?.id || "");
+  if (!/^plink_[A-Za-z0-9]{6,40}$/.test(id)) return res.status(400).json({ error: "Invalid payment link." });
+  try {
+    const result = await payLinks.confirm(id);
+    res.json({
+      paid: Boolean(result?.paid),
+      needsCheck: Boolean(result?.issue),
+      ...(result?.paid ? { orderNumber: result.order.number, total: result.order.total } : {}),
+    });
+  } catch (err) {
+    console.error(`pay-link confirm error: ${id}: ${err.message || err.error?.description}`);
+    res.status(502).json({ error: "Could not check the payment just now." });
+  }
+});
+
+app.get("/api/admin/pay-links/status", adminDataLimiter, requireAdmin, (req, res) => {
+  res.json({ success: true, on: payLinksOn() });
+});
+
+app.get("/api/admin/pay-links/report", adminDataLimiter, requireAdmin, (req, res) => {
+  const { from, to } = req.query;
+  if (!isIsoDay(from) || !isIsoDay(to) || from > to) return res.status(400).json({ error: "Choose a valid date range." });
+  res.json({ success: true, on: payLinksOn(), ...payLinkReport(allOrders(), { from, to }) });
+});
+
+app.post("/api/admin/orders/:id/pay-link", adminWriteLimiter, requireAdmin, async (req, res) => {
+  try {
+    res.json({ success: true, ...(await payLinks.linkFor(req.params.id)) });
+  } catch (err) {
+    courierError(res, "admin-pay-link", err);
+  }
+});
+
+// The warning has been dealt with by a person: refunded, or the order corrected.
+app.post("/api/admin/orders/:id/pay-link/resolved", adminWriteLimiter, requireAdmin, async (req, res) => {
+  try {
+    const { payIssue } = await getAdminOrder(req.params.id);
+    if (!payIssue.paymentId) return res.status(409).json({ error: "There is no payment to check on this order." });
+    res.json({ success: true, order: await liveOrders.save(req.params.id, { payIssue: { ...payIssue, resolved: true } }) });
+  } catch (err) {
+    courierError(res, "pay-link-resolved", err);
+  }
+});
+
 // --- SMS ---------------------------------------------------------------------
 
 app.get("/api/admin/sms/status", adminDataLimiter, requireAdmin, (req, res) => {
@@ -1898,6 +1989,7 @@ const courierOrders = {
   ...liveOrders,
   save: async (id, changes) => {
     const order = await liveOrders.save(id, changes);
+    payLinks.closeIfDone(order);
     if (changes.status) orderSms(order.id, changes.status, liveOrders);
     return order;
   },
@@ -1930,10 +2022,10 @@ app.post("/api/admin/orders/:id/courier/rates", adminDataLimiter, requireAdmin, 
 // Spends money from the Shiprocket wallet.
 app.post("/api/admin/orders/:id/courier/book", adminWriteLimiter, requireAdmin, async (req, res) => {
   try {
-    const result = await bookShipment(req.params.id, req.body, req.body?.courierId, {
+    const result = await payLinks.beforeBooking(req.params.id, () => bookShipment(req.params.id, req.body, req.body?.courierId, {
       wc: courierOrders,
       hsnFor: (productId) => getProduct(productId)?.hsn || "",
-    });
+    }));
     console.log(`shiprocket: order ${result.order.number} booked, ${result.courier} ${result.awb}`);
     res.json({ success: true, ...result });
   } catch (err) {

@@ -11,7 +11,7 @@ import { spawn } from "node:child_process";
 
 const WC_PORT = 4731;
 const MSG_PORT = 4732;
-const ON_PORT = 4733;
+const ON_PORT = 4735;
 const OFF_PORT = 4734;
 
 process.env.MSG91_BASE_URL = `http://127.0.0.1:${MSG_PORT}`;
@@ -202,7 +202,9 @@ describe("a COD order with the phone check on", () => {
 describe("the code itself", () => {
   const phone = "9844444444";
   const t0 = Date.UTC(2026, 11, 16, 10);
-  const lastCode = () => texts.at(-1).var1;
+  // Only codes: an order message from an earlier test can still be landing.
+  const codes = () => textsFor("codOtp");
+  const lastCode = () => codes().at(-1).var1;
 
   test("expires after ten minutes", async () => {
     const otp = await requestOtp({ phone, amount: 500 }, t0);
@@ -228,12 +230,12 @@ describe("the code itself", () => {
     assert.equal(checkOtp({ id: otp.id, skip: true }, phone, t0 + 60000).code, "otp_wait");
 
     await requestOtp({ id: otp.id, phone, amount: 500 }, t0 + 5000);
-    assert.equal(texts.length, 1, "nothing is sent again within 30 seconds");
+    assert.equal(codes().length, 1, "nothing is sent again within 30 seconds");
 
     const second = await requestOtp({ id: otp.id, phone, amount: 500 }, t0 + 31000);
     assert.equal(second.id, otp.id);
     assert.equal(second.canSkip, true);
-    assert.equal(texts.length, 2);
+    assert.equal(codes().length, 2);
     assert.equal(checkOtp({ id: otp.id, code: first }, phone, t0 + 32000).verified, true);
     assert.equal(checkOtp({ id: otp.id, skip: true }, phone, t0 + 40000).code, "otp_wait");
     assert.deepEqual(checkOtp({ id: otp.id, skip: true }, phone, t0 + 62000).verified, false);

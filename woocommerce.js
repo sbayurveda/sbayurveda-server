@@ -280,6 +280,20 @@ const SHIPROCKET_META_KEYS = {
 // Which messages this customer has already had, e.g. "confirmed,shipped".
 const SMS_SENT_KEY = "_sba_sms_sent";
 
+// The payment link sent for a cash-on-delivery order, and a payment through it
+// that could not be applied. Kept as JSON; see payLink.js.
+const PAY_LINK_KEY = "_sba_pay_link";
+const PAY_ISSUE_KEY = "_sba_pay_issue";
+
+function jsonMeta(metaData, key) {
+  try {
+    const value = JSON.parse(metaValue(metaData, key) || "{}");
+    return value && typeof value === "object" ? value : {};
+  } catch {
+    return {};
+  }
+}
+
 export function mapAdminOrder(order) {
   const lineItems = (order.line_items || []).map((li) => ({
     id: li.id,
@@ -294,6 +308,7 @@ export function mapAdminOrder(order) {
   }));
 
   const feeLines = (order.fee_lines || []).map((f) => ({
+    id: f.id,
     name: f.name,
     total: Number(f.total || 0),
     totalTax: Number(f.total_tax || 0),
@@ -371,6 +386,9 @@ export function mapAdminOrder(order) {
     // "yes" or "no" on COD orders placed while the phone check was on, else "".
     phoneVerified: String(metaValue(order.meta_data, "_sba_phone_verified") || ""),
     smsSent: String(metaValue(order.meta_data, SMS_SENT_KEY) || "").split(",").filter(Boolean),
+
+    payLink: jsonMeta(order.meta_data, PAY_LINK_KEY),
+    payIssue: jsonMeta(order.meta_data, PAY_ISSUE_KEY),
 
     trackingUrl: extractTrackingUrl(order.meta_data),
     trackingCode:
@@ -482,7 +500,7 @@ function addressPayload(input) {
   return out;
 }
 
-export async function updateWooOrder(orderId, { status, tracking, markPaid, billing, shipping, shiprocket, smsSent } = {}) {
+export async function updateWooOrder(orderId, { status, tracking, markPaid, billing, shipping, shiprocket, smsSent, payment, payLink, payIssue } = {}) {
   const payload = {};
 
   // A delivery address is wrong often enough — a missed flat number, a wrong
@@ -543,6 +561,30 @@ export async function updateWooOrder(orderId, { status, tracking, markPaid, bill
 
   if (Array.isArray(smsSent)) {
     payload.meta_data = [...(payload.meta_data || []), { key: SMS_SENT_KEY, value: smsSent.join(",") }];
+  }
+
+  if (payLink) {
+    payload.meta_data = [...(payload.meta_data || []), { key: PAY_LINK_KEY, value: JSON.stringify(payLink) }];
+  }
+  if (payIssue) {
+    payload.meta_data = [...(payload.meta_data || []), { key: PAY_ISSUE_KEY, value: JSON.stringify(payIssue) }];
+  }
+
+  // A cash-on-delivery order that has now been paid online.
+  //
+  // WooCommerce only accepts set_paid on an order that is awaiting payment, and
+  // silently ignores it on one already processing. Asking for "pending" in the
+  // same request is what makes it count; being paid then moves the order
+  // straight back to processing.
+  if (payment) {
+    payload.payment_method = "razorpay";
+    payload.payment_method_title = "Razorpay (UPI/Card)";
+    payload.transaction_id = payment.id;
+    payload.status = "pending";
+    payload.set_paid = true;
+    // A null name is how WooCommerce is told to remove a line.
+    if (payment.dropFeeIds?.length) payload.fee_lines = payment.dropFeeIds.map((id) => ({ id, name: null }));
+    payload.meta_data = [...(payload.meta_data || []), { key: "razorpay_payment_id", value: payment.id }];
   }
 
   if (!Object.keys(payload).length) throw new Error("Nothing to update");
