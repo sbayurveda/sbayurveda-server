@@ -9,6 +9,9 @@
 // That makes the webhook, the customer's browser and the regular check all safe
 // to act on, in any order and any number of times.
 
+import crypto from "crypto";
+import { payLinkSmsOn, sendSms, TRACK_LINK } from "./sms.js";
+
 const on = (v) => /^(on|true|yes|1)$/i.test(String(v || "").trim());
 const fail = (status, message) => Object.assign(new Error(message), { status });
 
@@ -38,6 +41,31 @@ export function reasonNotPayable(order) {
   if (order.trackingCode) return "The courier is already booked, so cash will be collected on delivery.";
   if (!["processing", "on-hold"].includes(order.status)) return `The order is "${order.status}", so it can't be paid online.`;
   return "";
+}
+
+// The code that goes in our own SMS link. Order numbers can be guessed; this
+// can't. Letters and digits only, so no phone cuts the link short.
+const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789";
+const newCode = () => Array.from({ length: 8 }, () => ALPHABET[crypto.randomInt(ALPHABET.length)]).join("");
+
+/** Splits "16302-AbC123xy" from the SMS link, or null if it isn't one. */
+export function parseSmsCode(value) {
+  const m = /^(\d{1,10})-([A-Za-z0-9]{8})$/.exec(String(value || ""));
+  return m ? { orderId: Number(m[1]), code: m[2] } : null;
+}
+
+/**
+ * Where a tap on the SMS link should lead. null means the code is wrong, which
+ * must look the same as an order that doesn't exist.
+ */
+export function openedLink(order, code, now = Date.now()) {
+  const link = order.payLink || {};
+  const real = Buffer.from(String(link.code || ""));
+  const given = Buffer.from(String(code));
+  if (!real.length || real.length !== given.length || !crypto.timingSafeEqual(real, given)) return null;
+  if (order.isPaid || link.state === "paid") return { state: "paid" };
+  if (link.state !== "open" || link.expires <= now || reasonNotPayable(order)) return { state: "closed" };
+  return { state: "open", url: link.url };
 }
 
 const IST_MS = 5.5 * HOURS;
@@ -145,6 +173,30 @@ export function createPayLinks({ razorpay, wc, siteUrl = "https://sbayurveda.com
     return done(saved);
   }
 
+  // Sends the link in our own words, or in Razorpay's if that isn't possible.
+  // In the background: the customer may be looking at the page waiting for it.
+  async function text(order) {
+    const { id, code, amount } = order.payLink;
+    try {
+      await sendSms("payLink", order.billing.phone, [
+        order.number, Math.round(amount), Math.round(order.total), `${TRACK_LINK}p=${order.number}-${code}`,
+      ]);
+      return;
+    } catch (err) {
+      console.error(`pay-link: our SMS for order ${order.number} failed, using Razorpay's: ${errorText(err)}`);
+    }
+    try {
+      await ask(razorpay.paymentLink.notifyBy(id, "sms"));
+    } catch (err) {
+      console.error(`pay-link: no SMS sent for order ${order.number}: ${errorText(err)}`);
+      // Counted when the link was saved, so it must be taken back.
+      await locked(order.id, async () => {
+        const fresh = await wc.load(order.id);
+        if (fresh.payLink.id === id) await mark(fresh, { texts: Math.max(0, (fresh.payLink.texts || 0) - 1) });
+      }).catch(() => {});
+    }
+  }
+
   const codFeeIds = (order) => order.feeLines.filter((f) => /cash on delivery/i.test(f.name) && f.total > 0).map((f) => f.id);
   const isOurs = (link) => Number(link?.notes?.order_id) > 0;
 
@@ -187,6 +239,8 @@ export function createPayLinks({ razorpay, wc, siteUrl = "https://sbayurveda.com
       const phone = String(order.billing?.phone || "").replace(/\D/g, "").slice(-10);
       const canText = /^[6-9]\d{9}$/.test(phone);
       const expires = now + LIFETIME_MS;
+      // Our wording compares two prices, so it needs them to differ.
+      const ourSms = canText && payLinkSmsOn() && Math.round(amount) < Math.round(order.total) && /^\d+$/.test(String(order.number));
       let link;
       try {
         link = await ask(razorpay.paymentLink.create({
@@ -201,7 +255,7 @@ export function createPayLinks({ razorpay, wc, siteUrl = "https://sbayurveda.com
             name: `${order.billing?.first_name || ""} ${order.billing?.last_name || ""}`.trim() || "Customer",
             ...(canText ? { contact: `+91${phone}` } : {}),
           },
-          notify: { sms: canText, email: false },
+          notify: { sms: canText && !ourSms, email: false },
           reminder_enable: false,
           notes: { order_id: String(order.id), order_number: String(order.number) },
           callback_url: `${siteUrl}/track-order?order=${order.number}`,
@@ -217,12 +271,15 @@ export function createPayLinks({ razorpay, wc, siteUrl = "https://sbayurveda.com
           // and dates the order from its first one.
           sentAt: order.payLink.sentAt || now,
           texts: (order.payLink.texts || 0) + (canText ? 1 : 0),
+          // The same for the life of the order, so an earlier SMS still works.
+          code: order.payLink.code || newCode(),
         } });
       } catch (err) {
         // A link nobody recorded could not be cancelled when the parcel goes.
         await ask(razorpay.paymentLink.cancel(link.id)).catch(() => {});
         throw err;
       }
+      if (ourSms) text(order);
     }
     return { url: order.payLink.url, amount, saving, expires: order.payLink.expires, order };
   });

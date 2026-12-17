@@ -49,13 +49,14 @@ export function readRecord(razorpayOrderId) {
 
 // Called when the payment is created, before the customer leaves for their
 // UPI app.
-export function savePending(razorpayOrderId, { quote, customer, attribution }) {
+export function savePending(razorpayOrderId, { quote, customer, attribution, owner }) {
   try {
     write(razorpayOrderId, {
       razorpayOrderId,
       quote,
       customer,
       attribution,
+      owner,
       createdAt: Date.now(),
       order: null,
     });

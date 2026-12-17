@@ -147,7 +147,8 @@ export function codAvailability({ collectable, items = [], phone, blockedProduct
     };
   }
 
-  if (isPhoneBlocked(phone)) {
+  // Either number: otherwise a second one is all it takes to get round a block.
+  if ([phone].flat().some(isPhoneBlocked)) {
     return {
       allowed: false,
       // No explanation to the customer. Telling someone their number has been

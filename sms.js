@@ -14,14 +14,18 @@ const TIMEOUT_MS = 8000;
 
 export const TEMPLATES = {
   codOtp: "6b228e8bf5515cdcc6034cf3",    // code, rupees
+  loginOtp: "6b228dee6cf5c7bf930f04d3",  // code
   confirmed: "6b228e0d8eb792aeae08d4a2", // order number, rupees
   shipped: "6b228e219e31adc5210e9f45",   // order number, tracking link
   delivered: "6b228e41de346f0d09059ca3", // order number
   delayed: "6b228e5ed7acb61a5d08dcc4",   // order number, days
+  // order number, online rupees, COD rupees, link. Set in Hostinger once the
+  // operator has approved the wording, which is also what switches it on.
+  get payLink() { return String(process.env.MSG91_PAY_LINK_TEMPLATE || "").trim(); },
 };
 
 // The operator has approved links starting with exactly this.
-const TRACK_LINK = "https://sbayurveda.com/track-order?";
+export const TRACK_LINK = "https://sbayurveda.com/track-order?";
 
 const on = (v) => /^(on|true|yes|1)$/i.test(String(v || "").trim());
 const fail = (status, message) => Object.assign(new Error(message), { status });
@@ -29,6 +33,7 @@ const fail = (status, message) => Object.assign(new Error(message), { status });
 // Read on each call rather than at import, so tests can flip them.
 export const smsConfigured = () => Boolean(process.env.MSG91_AUTH_KEY);
 export const codOtpOn = () => smsConfigured() && on(process.env.SMS_COD_OTP);
+export const payLinkSmsOn = () => smsConfigured() && Boolean(TEMPLATES.payLink);
 export const orderSmsOn = () => smsConfigured() && on(process.env.SMS_ORDER_UPDATES);
 
 // Ten digits for an Indian mobile, or "" for anything that can't get an SMS.

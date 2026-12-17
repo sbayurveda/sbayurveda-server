@@ -161,6 +161,11 @@ export async function createWooOrder({ pricedItems, customer, paymentMethod, pay
     email: customer.email,
     phone: customer.phone,
   };
+  // Messages and the account go to the buyer's number; the courier rings the
+  // one at the door. They differ only when someone orders for another person.
+  const buyerPhone = customer.accountPhone || customer.phone;
+  const last10 = (v) => String(v || "").replace(/\D/g, "").slice(-10);
+  const forSomeoneElse = last10(buyerPhone) !== last10(customer.phone);
 
   const order = await wcFetch("/orders", {
     method: "POST",
@@ -174,7 +179,7 @@ export async function createWooOrder({ pricedItems, customer, paymentMethod, pay
       // blank in both this dashboard and wp-admin, and making a payment
       // impossible to reconcile against Razorpay from the order screen.
       transaction_id: transactionId || undefined,
-      billing: address,
+      billing: { ...address, phone: buyerPhone },
       shipping: address,
       line_items: pricedItems.items.map((i) => ({ product_id: i.wcId, quantity: i.qty })),
       shipping_lines: shippingFee
@@ -190,7 +195,11 @@ export async function createWooOrder({ pricedItems, customer, paymentMethod, pay
           ? [{ name: `Discount (${coupon.code})`, total: String(-coupon.discount) }]
           : []),
       ],
-      meta_data: [...(metaData || []), ...attributionMeta(attribution)],
+      meta_data: [
+        ...(metaData || []),
+        ...(forSomeoneElse ? [{ key: DELIVERY_PHONE_KEY, value: customer.phone }] : []),
+        ...attributionMeta(attribution),
+      ],
     }),
   });
 
@@ -277,6 +286,13 @@ const SHIPROCKET_META_KEYS = {
   status: "_sba_sr_status",
 };
 
+// The number at the delivery address when it isn't the buyer's. WooCommerce
+// keeps it on the shipping address too, but only in newer versions.
+const DELIVERY_PHONE_KEY = "_sba_delivery_phone";
+
+// Who has proved this order is theirs: { phone, email }. See account.js.
+export const OWNER_KEY = "_sba_owner";
+
 // Which messages this customer has already had, e.g. "confirmed,shipped".
 const SMS_SENT_KEY = "_sba_sms_sent";
 
@@ -337,7 +353,13 @@ export function mapAdminOrder(order) {
     dateCompleted: order.date_completed,
 
     billing: order.billing || {},
-    shipping: order.shipping || {},
+    shipping: {
+      ...(order.shipping || {}),
+      phone: order.shipping?.phone || metaValue(order.meta_data, DELIVERY_PHONE_KEY) || "",
+    },
+    // Set only when the parcel goes to someone other than the buyer.
+    deliveryPhone: metaValue(order.meta_data, DELIVERY_PHONE_KEY) || "",
+    owner: jsonMeta(order.meta_data, OWNER_KEY),
     customerNote: order.customer_note || "",
 
     lineItems,
@@ -500,7 +522,7 @@ function addressPayload(input) {
   return out;
 }
 
-export async function updateWooOrder(orderId, { status, tracking, markPaid, billing, shipping, shiprocket, smsSent, payment, payLink, payIssue } = {}) {
+export async function updateWooOrder(orderId, { status, tracking, markPaid, billing, shipping, shiprocket, smsSent, payment, payLink, payIssue, owner } = {}) {
   const payload = {};
 
   // A delivery address is wrong often enough — a missed flat number, a wrong
@@ -561,6 +583,10 @@ export async function updateWooOrder(orderId, { status, tracking, markPaid, bill
 
   if (Array.isArray(smsSent)) {
     payload.meta_data = [...(payload.meta_data || []), { key: SMS_SENT_KEY, value: smsSent.join(",") }];
+  }
+
+  if (owner) {
+    payload.meta_data = [...(payload.meta_data || []), { key: OWNER_KEY, value: JSON.stringify(owner) }];
   }
 
   if (payLink) {

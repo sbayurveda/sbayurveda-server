@@ -8,7 +8,7 @@
 function haystack(o) {
   const b = o.billing || {};
   return [
-    o.number, o.id, b.first_name, b.last_name, b.email, b.phone,
+    o.number, o.id, b.first_name, b.last_name, b.email, b.phone, o.shipping?.phone,
     o.transactionId, o.trackingCode,
     ...(o.lineItems || []).map((li) => li.name),
   ].join(" ").toLowerCase();

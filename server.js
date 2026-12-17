@@ -13,16 +13,21 @@ import {
   fetchOrdersInRange,
   ALLOWED_ORDER_STATUSES,
   setOrderInvoiceNo,
+  OWNER_KEY,
   getAdminOrder,
 } from "./woocommerce.js";
 import {
   shiprocketConfigured, parseParcel, courierRates, bookShipment, shipmentLabel, enqueueUpdate,
 } from "./shiprocket.js";
 import {
-  smsConfigured, codOtpOn, orderSmsOn, sendSms, orderSms, delayedSms, outboundIps,
+  smsConfigured, codOtpOn, orderSmsOn, sendSms, orderSms, delayedSms, outboundIps, mobile,
 } from "./sms.js";
 import { requestOtp, liveOtp, checkOtp } from "./codOtp.js";
-import { createPayLinks, payLinksOn, payLinkReport } from "./payLink.js";
+import { createPayLinks, payLinksOn, payLinkReport, parseSmsCode, openedLink } from "./payLink.js";
+import {
+  loginOn, emailLoginOn, sessionOf, setSession, accountView, ordersFor, ownerMark, mayClaim, countMiss,
+} from "./account.js";
+import { destination, sendLoginOtp, checkLoginOtp } from "./loginOtp.js";
 import { computeAnalytics } from "./analytics.js";
 import {
   startStore, storeStatus, syncAll, allProducts, allOrders, upsertProduct, upsertOrder,
@@ -235,8 +240,10 @@ async function ensureOrderForPayment({ razorpayOrderId, razorpayPaymentId, fallb
         { key: "razorpay_order_id", value: razorpayOrderId },
         { key: "razorpay_payment_id", value: razorpayPaymentId },
         ...(incomplete ? [{ key: "_sba_needs_review", value: "yes" }] : []),
+        ...ownerMeta(record?.owner),
       ],
     });
+    showInAccount(order.id);
 
     if (incomplete) {
       // Marking an order paid makes WooCommerce run payment_complete(), which
@@ -432,6 +439,8 @@ app.use(
       if (!origin || ALLOWED_ORIGINS.includes(origin)) cb(null, true);
       else cb(new Error("Not allowed by CORS"));
     },
+    // The customer's sign-in cookie. Only the origins listed above can use it.
+    credentials: true,
   })
 );
 app.use((req, res, next) => {
@@ -1604,11 +1613,131 @@ app.post("/api/admin/orders/:id/notes", adminWriteLimiter, requireAdmin, async (
   }
 });
 
+// --- Customer accounts -------------------------------------------------------
+
+// The buyer's own number, when the one at the delivery address is someone
+// else's. Returns the customer to use, or null when that number is unusable.
+function withAccountPhone(customer) {
+  if (!customer?.accountPhone) return customer;
+  const accountPhone = mobile(customer.accountPhone);
+  return accountPhone ? { ...customer, accountPhone } : null;
+}
+const buyerPhone = (customer) => customer?.accountPhone || customer?.phone;
+
+// Proof to store with an order placed while signed in.
+function ownerAtCheckout(req, customer) {
+  return ownerMark({ billing: { phone: buyerPhone(customer), email: customer?.email } }, sessionOf(req));
+}
+function ownerMeta(owner) {
+  return owner ? [{ key: OWNER_KEY, value: JSON.stringify(owner) }] : [];
+}
+
+// The local copy of the order book is refreshed every ten minutes; someone who
+// has just ordered looks straight away.
+function showInAccount(orderId) {
+  if (!loginOn()) return;
+  getAdminOrder(orderId).then(upsertOrder).catch((err) => console.error(`account: order ${orderId} not read back: ${err.message}`));
+}
+
+// Every visit asks this once, and many phones share one mobile-network address.
+const accountLimiter = createRateLimiter({
+  windowMs: FIFTEEN_MIN,
+  max: 1000,
+  message: "Too many requests. Please wait a few minutes and try again.",
+});
+const loginLimiter = createRateLimiter({
+  windowMs: FIFTEEN_MIN,
+  max: 30,
+  message: "Too many attempts. Please wait a few minutes and try again.",
+});
+
+function accountError(res, label, err) {
+  if (!err.status) console.error(`${label} error:`, err.message);
+  res.status(err.status || 502).json({ error: err.status ? err.message : "Something went wrong. Please try again." });
+}
+
+// Marks one order as this customer's. Null when the number and the contact
+// details don't belong together, or there is no such order.
+async function claimOrder(session, number) {
+  const n = String(number || "").replace(/\D/g, "").slice(0, 10);
+  const order = n && allOrders().find((o) => String(o.number) === n);
+  const owner = order && ownerMark(order, session);
+  if (!owner) return null;
+  const { mine } = ordersFor(allOrders(), session);
+  if (mine.includes(order)) return order;
+  return liveOrders.save(order.id, { owner });
+}
+
+app.use("/api/account", (req, res, next) => {
+  res.setHeader("Cache-Control", "no-store, private");
+  if (!loginOn() && req.method !== "GET") return res.status(503).json({ error: "Sign-in isn't available at the moment." });
+  next();
+});
+
+// Also how the site finds out whether sign-in is offered at all.
+app.get("/api/account", accountLimiter, (req, res) => {
+  const session = sessionOf(req);
+  res.json({ on: loginOn(), emailOn: emailLoginOn(), ...(session ? accountView(allOrders(), session) : { signedIn: false }) });
+});
+
+app.post("/api/account/otp", loginLimiter, async (req, res) => {
+  try {
+    const dest = destination(req.body?.to);
+    if (!dest || (dest.via === "email" && !emailLoginOn())) {
+      return res.status(400).json({
+        error: emailLoginOn() ? "Enter a 10-digit mobile number or an email address." : "Enter a 10-digit mobile number.",
+      });
+    }
+    // Sent to anyone who asks, customer or not, so it says nothing about who is.
+    res.json({ via: dest.via, to: dest.to, ...(await sendLoginOtp(dest)) });
+  } catch (err) {
+    accountError(res, "account-otp", err);
+  }
+});
+
+app.post("/api/account/verify", loginLimiter, async (req, res) => {
+  try {
+    const session = checkLoginOtp(req.body?.id, req.body?.code);
+    // Orders this very browser placed: it already holds their numbers, so the
+    // customer need not type them.
+    const known = Array.isArray(req.body?.orders) ? req.body.orders.slice(0, 5) : [];
+    for (const number of known) {
+      await claimOrder(session, number).catch((err) => console.error(`account: could not link order ${number}: ${err.message}`));
+    }
+    setSession(req, res, session);
+    res.json({ on: true, emailOn: emailLoginOn(), ...accountView(allOrders(), session) });
+  } catch (err) {
+    accountError(res, "account-verify", err);
+  }
+});
+
+app.post("/api/account/claim", loginLimiter, async (req, res) => {
+  try {
+    const session = sessionOf(req);
+    if (!session) return res.status(401).json({ error: "Please sign in again." });
+    if (!mayClaim(session)) return res.status(429).json({ error: "Too many wrong order numbers. Please try again tomorrow, or call us." });
+    if (!(await claimOrder(session, req.body?.orderNumber))) {
+      countMiss(session);
+      return res.status(404).json({ error: "That order number doesn't match. Please check it and try again." });
+    }
+    res.json({ on: true, emailOn: emailLoginOn(), ...accountView(allOrders(), session) });
+  } catch (err) {
+    accountError(res, "account-claim", err);
+  }
+});
+
+app.post("/api/account/logout", (req, res) => {
+  setSession(req, res, null);
+  res.json({ success: true });
+});
+
 // Step 1 (online payment): price the cart from live WooCommerce data, apply
 // any coupon, create a Razorpay order for the trusted total, cache the quote.
 app.post("/api/create-payment", orderCreationLimiter, async (req, res) => {
   try {
-    const { items, couponCode, customer, attribution } = req.body;
+    const { items, couponCode, attribution } = req.body;
+    const customer = withAccountPhone(req.body.customer);
+    if (customer === null) return res.status(400).json({ error: "Please enter a valid 10-digit account number." });
     if (!Array.isArray(items) || items.length === 0) {
       return res.status(400).json({ error: "Cart is empty" });
     }
@@ -1642,7 +1771,7 @@ app.post("/api/create-payment", orderCreationLimiter, async (req, res) => {
     quoteCache.set(razorpayOrder.id, quote);
     // Written to disk before the customer leaves for their UPI app, so the
     // webhook can finish the order even if they never come back.
-    savePending(razorpayOrder.id, { quote, customer, attribution });
+    savePending(razorpayOrder.id, { quote, customer, attribution, owner: ownerAtCheckout(req, customer) });
 
     res.json({
       razorpayOrderId: razorpayOrder.id,
@@ -1733,13 +1862,14 @@ async function quoteCod({ items, couponCode, phone }) {
 // problem here: if the cart itself is at fault, the order call says so.
 app.post("/api/cod-otp", otpLimiter, async (req, res) => {
   try {
-    const { items, couponCode, phone, id } = req.body || {};
+    // `phone` gets the code; `deliveryPhone` is only checked against the rules.
+    const { items, couponCode, phone, deliveryPhone, id } = req.body || {};
     if (!codOtpOn()) return res.json({ required: false });
 
     let amount = liveOtp(id, phone)?.amount;
     if (amount === undefined) {
       if (!Array.isArray(items) || !items.length || items.length > MAX_CART_ITEMS) return res.json({ required: false });
-      const quote = await quoteCod({ items, couponCode, phone });
+      const quote = await quoteCod({ items, couponCode, phone: [phone, deliveryPhone] });
       if (!quote.verdict.allowed) return res.json({ required: false });
       amount = quote.total;
     }
@@ -1757,7 +1887,9 @@ app.post("/api/cod-order", orderCreationLimiter, async (req, res) => {
   let otpRecord = null;
   let phoneVerified = false;
   try {
-    const { items, customer, couponCode, attribution, otp } = req.body;
+    const { items, couponCode, attribution, otp } = req.body;
+    const customer = withAccountPhone(req.body.customer);
+    if (customer === null) return res.status(400).json({ error: "Please enter a valid 10-digit account number." });
     if (!Array.isArray(items) || items.length === 0) {
       return res.status(400).json({ error: "Cart is empty" });
     }
@@ -1767,7 +1899,7 @@ app.post("/api/cod-order", orderCreationLimiter, async (req, res) => {
 
     const phoneCheck = codOtpOn();
     if (phoneCheck) {
-      const check = checkOtp(otp, customer?.phone);
+      const check = checkOtp(otp, buyerPhone(customer));
       if (!check.ok) return res.status(400).json({ error: check.error, code: check.code });
       if (check.order) return res.json({ success: true, ...check.order });
       phoneVerified = check.verified;
@@ -1780,7 +1912,7 @@ app.post("/api/cod-order", orderCreationLimiter, async (req, res) => {
 
     let quote;
     try {
-      quote = await quoteCod({ items, couponCode, phone: customer?.phone });
+      quote = await quoteCod({ items, couponCode, phone: [customer?.phone, buyerPhone(customer)] });
     } catch (priceErr) {
       return res.status(400).json({ error: priceErr.message });
     }
@@ -1803,6 +1935,7 @@ app.post("/api/cod-order", orderCreationLimiter, async (req, res) => {
       metaData: [
         { key: "cod_fee", value: String(codRules().fee) },
         ...(phoneCheck ? [{ key: "_sba_phone_verified", value: phoneVerified ? "yes" : "no" }] : []),
+        ...ownerMeta(ownerAtCheckout(req, customer)),
       ],
     });
 
@@ -1810,7 +1943,12 @@ app.post("/api/cod-order", orderCreationLimiter, async (req, res) => {
     if (otpRecord) otpRecord.order = placed;
     orderSms(order.id, "confirmed", liveOrders);
     payLinks.offer(order.id);
-    res.json({ success: true, ...placed });
+    showInAccount(order.id);
+    // They have just entered a code from this phone, so a second one to sign in
+    // would be pointless. Never replaces someone already signed in.
+    const signedIn = loginOn() && phoneVerified && otp?.keep === true && !sessionOf(req);
+    if (signedIn) setSession(req, res, { phone: mobile(buyerPhone(customer)) });
+    res.json({ success: true, ...placed, ...(signedIn ? { signedIn } : {}) });
   } catch (err) {
     // A COD order has no second chance. An online payment that fails here is
     // still rescued by Razorpay's webhook, but nothing calls back for COD — if
@@ -1903,6 +2041,24 @@ app.post("/api/order/:id/pay-link", orderLookupLimiter, async (req, res) => {
     if (err.status !== 409) console.error("pay-link error:", err.message);
     res.json({ available: false });
   }
+});
+
+// Someone tapped the link in our SMS. The code in it is what proves it's theirs.
+app.post("/api/pay-link/open", orderLookupLimiter, async (req, res) => {
+  const wanted = parseSmsCode(req.body?.p);
+  if (!wanted) return res.status(404).json({ error: "This link is not valid." });
+  let order;
+  try {
+    order = await getAdminOrder(wanted.orderId);
+  } catch (err) {
+    if (!/WooCommerce API 404/.test(err.message)) {
+      console.error("pay-link open error:", err.message);
+      return res.status(502).json({ error: "Could not open the payment page just now." });
+    }
+  }
+  const found = order && openedLink(order, wanted.code);
+  if (!found) return res.status(404).json({ error: "This link is not valid." });
+  res.json({ orderNumber: order.number, ...found });
 });
 
 // Razorpay sends the customer back to the site with the link's id. It is only a

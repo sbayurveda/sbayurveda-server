@@ -9,10 +9,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
-import { createPayLinks, onlineAmount, reasonNotPayable, payLinkReport } from "../payLink.js";
+import { createPayLinks, onlineAmount, reasonNotPayable, payLinkReport, parseSmsCode, openedLink } from "../payLink.js";
 import { mapAdminOrder } from "../woocommerce.js";
 
-const [WC, RZP, SHIP, ON, OFF] = [4741, 4742, 4743, 4744, 4745];
+const [WC, RZP, SHIP, ON, OFF, OURS, MSG] = [4741, 4742, 4743, 4744, 4745, 4746, 4747];
 const SECRET = "hook-secret";
 const PHONE = "9812345678";
 
@@ -20,6 +20,10 @@ const orders = new Map();
 const links = new Map();
 const notes = [];
 const shipments = [];
+const texts = [];        // sent by MSG91
+const rzpTexts = [];     // link ids Razorpay was asked to text
+let msgMode = "ok";      // ok | refuse
+let failNotify = false;
 let rzpMode = "ok";      // ok | down
 let failSaves = 0;       // WooCommerce refuses this many order updates
 let servers = [], fakes = [], dir, token;
@@ -98,12 +102,26 @@ function fakeRazorpay() {
     }
     const link = links.get(id);
     if (!link) return bad("The id provided does not exist");
+    if (id && action === "notify_by") {
+      if (failNotify) return bad("sms failed");
+      rzpTexts.push(id);
+      return reply(res, { success: true });
+    }
     if (action === "cancel") {
       if (link.status === "paid") return bad("cannot cancel or expire an already paid/partially paid link");
       if (link.status !== "created") return bad("cannot cancel or expire an expired link");
       link.status = "cancelled";
     }
     reply(res, link);
+  });
+}
+
+function fakeMsg91() {
+  listen(MSG, async (req, res) => {
+    const b = await body(req);
+    if (msgMode === "refuse") return reply(res, { type: "error", message: "no" });
+    texts.push({ template: b.template_id, ...b.recipients[0] });
+    reply(res, { type: "success", message: "1" });
   });
 }
 
@@ -174,8 +192,9 @@ const assertPaidOnce = (o, id) => {
 
 before(async () => {
   dir = mkdtempSync(join(tmpdir(), "sba-link-"));
-  fakeWoo(); fakeRazorpay(); fakeShiprocket();
-  await Promise.all([startServer(ON, { COD_PAY_LINK: "on" }), startServer(OFF, { COD_PAY_LINK: "" })]);
+  fakeWoo(); fakeRazorpay(); fakeShiprocket(); fakeMsg91();
+  await Promise.all([startServer(ON, { COD_PAY_LINK: "on" }), startServer(OFF, { COD_PAY_LINK: "" }),
+    startServer(OURS, { COD_PAY_LINK: "on", MSG91_AUTH_KEY: "k", MSG91_BASE_URL: `http://127.0.0.1:${MSG}`, MSG91_PAY_LINK_TEMPLATE: "tmpl-pay" })]);
   token = (await send("/api/admin/login", { username: "tester", password: "pw" })).token;
 });
 after(() => {
@@ -183,7 +202,7 @@ after(() => {
   fakes.forEach((f) => { f.closeAllConnections?.(); f.close(); });
   rmSync(dir, { recursive: true, force: true });
 });
-beforeEach(() => { notes.length = 0; shipments.length = 0; rzpMode = "ok"; failSaves = 0; });
+beforeEach(() => { notes.length = 0; shipments.length = 0; rzpMode = "ok"; failSaves = 0; msgMode = "ok"; failNotify = false; texts.length = 0; rzpTexts.length = 0; });
 
 describe("the price of paying online", () => {
   test("leaves out the COD fee and nothing else", () => {
@@ -476,6 +495,88 @@ describe("the campaign report", () => {
     assert.equal(after.paid - before.paid, 1);
     assert.equal(after.texts - before.texts, 1);
     assert.equal(after.paidAmount - before.paidAmount, 900);
+  });
+});
+
+describe("the SMS in our own words", () => {
+  const ours = async (o) => {
+    const r = await send(`/api/admin/orders/${o.id}/pay-link`, {}, { admin: true, port: OURS });
+    assert.equal(r.status, 200, r.error);
+    return [...links.values()].find((l) => l.short_url === r.url);
+  };
+  const open = (p) => send("/api/pay-link/open", { p }, { port: OURS });
+
+  test("carries both prices and our own link, and Razorpay stays quiet", async () => {
+    const o = addOrder();
+    const l = await ours(o);
+    assert.ok(await until(() => texts.length === 1));
+    assert.equal(l.notify.sms, false);
+    const t = texts[0];
+    assert.equal(t.template, "tmpl-pay");
+    assert.equal(t.mobiles, `91${PHONE}`);
+    assert.deepEqual([t.var1, t.var2, t.var3], [o.number, "900", "936"]);
+    assert.equal(t.var4, `https://sbayurveda.com/track-order?p=${o.number}-${linkMeta(o).code}`);
+    const sms = `Your SB Ayurveda order ${t.var1}: pay Rs ${t.var2} online now instead of Rs ${t.var3} on delivery: ${t.var4} - SB Ayurveda`;
+    assert.ok(sms.length <= 160, `${sms.length} characters`);
+    assert.equal(rzpTexts.length, 0);
+    await ours(o);
+    assert.equal(texts.length, 1, "copying the link again does not text again");
+  });
+
+  test("the link opens Razorpay's page, with the right code only", async () => {
+    const o = addOrder();
+    const l = await ours(o);
+    const { code } = linkMeta(o);
+    assert.deepEqual(await open(`${o.number}-${code}`), { status: 200, orderNumber: o.number, state: "open", url: l.short_url });
+    const wrong = await open(`${o.number}-AAAAAAAA`);
+    const nobody = await open("99999999-AAAAAAAA");
+    assert.equal(wrong.status, 404);
+    assert.deepEqual(wrong, nobody, "a wrong code looks the same as no such order");
+    for (const p of ["", o.number, `${o.number}-`, "../1-AAAAAAAA", null]) assert.equal((await open(p)).status, 404);
+  });
+
+  test("an order without a link can't be opened with an empty code", () => {
+    const o = mapAdminOrder(addOrder());
+    assert.equal(openedLink(o, ""), null);
+    assert.equal(openedLink(o, "undefined"), null);
+    assert.equal(parseSmsCode("16302-AbC123x"), null);
+  });
+
+  test("once paid, shipped or expired it says so and gives no link", async () => {
+    const a = addOrder();
+    const id = pay(await ours(a));
+    await captured(id);
+    assert.deepEqual(await open(`${a.number}-${linkMeta(a).code}`), { status: 200, orderNumber: a.number, state: "paid" });
+    const b = addOrder();
+    await ours(b);
+    await book(b);
+    assert.deepEqual(await open(`${b.number}-${linkMeta(b).code}`), { status: 200, orderNumber: b.number, state: "closed" });
+    const c = addOrder();
+    await ours(c);
+    assert.equal(openedLink(mapAdminOrder(c), linkMeta(c).code, Date.now() + 25 * 3600 * 1000).state, "closed");
+  });
+
+  test("MSG91 failing sends Razorpay's SMS instead", async () => {
+    msgMode = "refuse";
+    const o = addOrder();
+    const l = await ours(o);
+    assert.ok(await until(() => rzpTexts.includes(l.id)));
+    assert.equal(linkMeta(o).texts, 1);
+  });
+
+  test("both failing is not counted as sent, and the link still works", async () => {
+    msgMode = "refuse"; failNotify = true;
+    const o = addOrder();
+    await ours(o);
+    assert.ok(await until(() => linkMeta(o).texts === 0));
+    assert.equal((await open(`${o.number}-${linkMeta(o).code}`)).state, "open");
+  });
+
+  test("with no COD fee to save, Razorpay's neutral wording is used", async () => {
+    const o = addOrder({ fee_lines: [{ name: "Cash on Delivery Fee", total: "0.00" }] });
+    const l = await ours(o);
+    assert.equal(l.notify.sms, true);
+    assert.equal(texts.length, 0);
   });
 });
 
