@@ -23,6 +23,7 @@ import {
 } from "./sms.js";
 import { requestOtp, liveOtp, checkOtp } from "./codOtp.js";
 import { createPayLinks, payLinksOn, payLinkReport, parseSmsCode, openedLink } from "./payLink.js";
+import { createReminders, checkoutReminderOn, boughtTogether } from "./reminders.js";
 import {
   loginOn, emailLoginOn, sessionOf, setSession, accountView,
 } from "./account.js";
@@ -1250,6 +1251,7 @@ app.get("/api/cod-rules", (req, res) => {
     maxOrderValue: r.maxOrderValue,
     fee: r.fee,
     blockedProductIds: [...blockedProductIds()],
+    reminder: checkoutReminderOn(),
   });
 });
 
@@ -1982,6 +1984,32 @@ const liveOrders = {
 
 const payLinks = createPayLinks({ razorpay, wc: liveOrders, siteUrl: process.env.SITE_URL || undefined });
 setInterval(() => payLinks.sweep(allOrders()), 10 * 60 * 1000).unref();
+
+// --- Reminder texts and "bought together" ------------------------------------
+
+const reminders = createReminders({ wc: liveOrders, orders: allOrders, syncedAt: () => storeStatus().syncedAt?.orders || 0 });
+setInterval(() => reminders.sweep(), 10 * 60 * 1000).unref();
+
+// The website reports a mobile number typed at checkout, with the basket, so a
+// basket left behind can be followed up once. Says nothing back either way.
+app.post("/api/checkout-started", orderLookupLimiter, (req, res) => {
+  try {
+    if (checkoutReminderOn()) reminders.checkoutStarted({ phone: req.body?.phone, items: req.body?.items });
+  } catch {
+    // Never matters to the customer.
+  }
+  res.json({ success: true });
+});
+
+// Worked out from the local order copy at most once an hour.
+let together = { at: 0, map: {} };
+app.get("/api/bought-together", (req, res) => {
+  if (Date.now() - together.at > 60 * 60 * 1000 && allOrders().length) {
+    together = { at: Date.now(), map: boughtTogether(allOrders()) };
+  }
+  res.setHeader("Cache-Control", "public, max-age=3600");
+  res.json({ success: true, together: together.map });
+});
 
 // For the "order placed" page. Like the lookup above, an order number alone is
 // not enough. `available: false` simply means the offer isn't shown.

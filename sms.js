@@ -55,7 +55,7 @@ export async function sendSms(template, phone, vars) {
     res = await fetch(`${API}/api/v5/flow`, {
       method: "POST",
       headers: { "Content-Type": "application/json", accept: "application/json", authkey: process.env.MSG91_AUTH_KEY },
-      body: JSON.stringify({ template_id: TEMPLATES[template], short_url: "0", recipients: [recipient] }),
+      body: JSON.stringify({ template_id: typeof template === "object" ? template.templateId : TEMPLATES[template], short_url: "0", recipients: [recipient] }),
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
   } catch {
