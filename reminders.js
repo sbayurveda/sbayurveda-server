@@ -12,6 +12,9 @@
 // The link carries product ids, never the order: anyone can guess an order
 // number, and what someone bought for their health is theirs alone.
 
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { mobile, smsConfigured, sendSms, TRACK_LINK } from "./sms.js";
 
 const HOUR = 60 * 60 * 1000;
@@ -79,7 +82,42 @@ export function dueForReorder(orders, now = Date.now()) {
   return due;
 }
 
-export function createReminders({ wc, orders, syncedAt = () => Date.now() }) {
+// What was sent, and "Add all" taps, for the admin report: { at, kind }. Kept on
+// disk beside the order copy so a restart doesn't zero the counts. No numbers.
+const LOG_FILE = path.join(process.env.STORE_DIR || path.join(os.tmpdir(), "sba-store"), "reminder-log.json");
+const LOG_MAX = 20000;
+export const KINDS = ["reorder", "checkout_reminder", "together_add"];
+
+function readLog(file) {
+  try {
+    const rows = JSON.parse(fs.readFileSync(file, "utf8"));
+    return Array.isArray(rows) ? rows.filter((e) => KINDS.includes(e?.kind) && Number.isFinite(e.at)) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function createLog(file = LOG_FILE) {
+  const rows = readLog(file);
+  return {
+    rows,
+    add(kind, at = Date.now()) {
+      if (!KINDS.includes(kind)) return;
+      rows.push({ at, kind });
+      if (rows.length > LOG_MAX) rows.splice(0, rows.length - LOG_MAX);
+      try {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        const tmp = `${file}.${process.pid}.tmp`;
+        fs.writeFileSync(tmp, JSON.stringify(rows), { mode: 0o600 });
+        fs.renameSync(tmp, file);
+      } catch (err) {
+        console.error(`reminders: could not save the log: ${err.message}`);
+      }
+    },
+  };
+}
+
+export function createReminders({ wc, orders, syncedAt = () => Date.now(), log = createLog() }) {
   const started = new Map(); // phone -> { at, items }
   const lastSent = new Map(); // phone -> time
   let day = "";
@@ -119,6 +157,7 @@ export function createReminders({ wc, orders, syncedAt = () => Date.now() }) {
       sentToday += 1;
       try {
         await sendSmsWith("MSG91_CHECKOUT_TEMPLATE", phone, [linkFor(s.items, "checkout_reminder")]);
+        log.add("checkout_reminder", now);
         console.log(`reminders: finish-your-order SMS sent to ******${phone.slice(-4)}`);
       } catch (err) {
         console.error(`reminders: finish-your-order SMS failed: ${err.message}`);
@@ -139,6 +178,7 @@ export function createReminders({ wc, orders, syncedAt = () => Date.now() }) {
       sentToday += 1;
       try {
         await sendSmsWith("MSG91_REORDER_TEMPLATE", phone, [linkFor(fresh.lineItems, "reorder")]);
+        log.add("reorder", now);
         await wc.note(o.id, "Reorder reminder SMS sent.").catch(() => {});
       } catch (err) {
         await wc.note(o.id, `Reorder reminder SMS not sent. ${err.message}`).catch(() => {});
@@ -161,7 +201,7 @@ export function createReminders({ wc, orders, syncedAt = () => Date.now() }) {
     }
   }
 
-  return { checkoutStarted, sweep, _state: { started, lastSent } };
+  return { checkoutStarted, sweep, log, _state: { started, lastSent } };
 }
 
 // The template id is read when sending, so a change in Hostinger needs no deploy.
@@ -194,4 +234,43 @@ export function boughtTogether(orders, { top = 3 } = {}) {
     if (best.length) out[a] = best;
   }
   return out;
+}
+
+// --- the admin report -------------------------------------------------------
+
+const IST_DAY = (ms) => new Date(ms + IST).toISOString().slice(0, 10);
+const NOT_SALES = ["cancelled", "failed", "trash", "refunded", "checkout-draft", "pending"];
+
+/**
+ * For a range of India days: texts sent and orders that came from each link,
+ * "Add all" taps, and how many orders were paid online (the "Save Rs 36" label).
+ * An order counts for a campaign when its customer arrived through that link.
+ */
+export function reminderReport(orders, events, { from, to }) {
+  const inRange = (d) => d >= from && d <= to;
+  const blank = () => ({ texts: 0, orders: 0, value: 0, online: 0 });
+  const out = { reorder: blank(), checkout_reminder: blank(), together: { taps: 0 }, payment: { orders: 0, online: 0 } };
+  const rows = [];
+  for (const e of events) {
+    if (!inRange(IST_DAY(e.at))) continue;
+    if (e.kind === "together_add") out.together.taps += 1;
+    else out[e.kind].texts += 1;
+  }
+  for (const o of orders) {
+    const d = String(o.dateCreated || "").slice(0, 10);
+    if (!inRange(d) || NOT_SALES.includes(o.status)) continue;
+    const online = o.paymentMethod !== "cod";
+    out.payment.orders += 1;
+    if (online) out.payment.online += 1;
+    const c = out[o.utmCampaign];
+    if (!c || o.utmCampaign === "together") continue;
+    c.orders += 1;
+    c.value += Number(o.total) || 0;
+    if (online) c.online += 1;
+    rows.push({
+      id: o.id, number: o.number, campaign: o.utmCampaign, day: d, total: Number(o.total) || 0, online, status: o.status,
+      name: `${o.billing?.first_name || ""} ${o.billing?.last_name || ""}`.trim(),
+    });
+  }
+  return { ...out, rows: rows.sort((a, b) => b.day.localeCompare(a.day) || b.id - a.id).slice(0, 200) };
 }

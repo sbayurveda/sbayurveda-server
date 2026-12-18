@@ -19,12 +19,17 @@ const msg91 = http.createServer((req, res) => {
   });
 });
 
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+const STORE = mkdtempSync(join(tmpdir(), "sba-reminders-"));
+process.env.STORE_DIR = STORE;
 process.env.MSG91_BASE_URL = `http://127.0.0.1:${MSG}`;
 process.env.MSG91_AUTH_KEY = "test-key";
 const R = await import("../reminders.js");
 
 before(() => new Promise((ok) => msg91.listen(MSG, "127.0.0.1", ok)));
-after(() => msg91.close());
+after(() => { msg91.close(); rmSync(STORE, { recursive: true, force: true }); });
 
 const DAY = 24 * 60 * 60 * 1000;
 // 12:30 in India on a fixed day.
@@ -196,5 +201,42 @@ describe("bought together", () => {
 
   test("nothing from a pair seen once or twice", () => {
     assert.deepEqual(R.boughtTogether([o([5, 6]), o([5, 6])]), {});
+  });
+});
+
+describe("the admin report", () => {
+  test("texts by day, orders that came through each link, taps, and online share", () => {
+    const at = (d, h = 6) => Date.UTC(2026, 11, d, h);
+    const events = [
+      { at: at(10), kind: "reorder" }, { at: at(11), kind: "reorder" }, { at: at(11), kind: "checkout_reminder" },
+      { at: at(12), kind: "together_add" }, { at: at(1), kind: "reorder" }, // outside the range
+    ];
+    const o = (id, day, campaign, total, cod, status = "processing") => ({
+      id, number: String(id), dateCreated: `2026-12-${day}T12:00:00`, utmCampaign: campaign, total, status,
+      paymentMethod: cod ? "cod" : "razorpay", billing: { first_name: "A", last_name: "B" },
+    });
+    const orders = [o(1, 11, "reorder", 500, false), o(2, 12, "reorder", 300, true), o(3, 12, "checkout_reminder", 700, true),
+      o(4, 12, "", 900, false), o(5, 12, "reorder", 400, false, "cancelled"), o(6, "01", "reorder", 100, false)];
+    const r = R.reminderReport(orders, events, { from: "2026-12-10", to: "2026-12-18" });
+    assert.deepEqual(r.reorder, { texts: 2, orders: 2, value: 800, online: 1 });
+    assert.deepEqual(r.checkout_reminder, { texts: 1, orders: 1, value: 700, online: 0 });
+    assert.deepEqual(r.together, { taps: 1 });
+    assert.deepEqual(r.payment, { orders: 4, online: 2 });
+    assert.deepEqual(r.rows.map((x) => x.number), ["3", "2", "1"]);
+  });
+
+  test("the log keeps what was sent across a restart, and nothing it shouldn't", () => {
+    const file = join(STORE, "log-test.json");
+    const a = R.createLog(file);
+    a.add("reorder", 1);
+    a.add("nonsense", 2);
+    assert.deepEqual(R.createLog(file).rows, [{ at: 1, kind: "reorder" }]);
+  });
+
+  test("a sent text is logged", async () => {
+    const list = [order({ phone: "9812121212", daysAgo: 30 })];
+    const log = R.createLog(join(STORE, "log-send.json"));
+    await R.createReminders({ wc: fakeWc(list), orders: () => list, log }).sweep(NOON);
+    assert.deepEqual(log.rows.map((e) => e.kind), ["reorder"]);
   });
 });

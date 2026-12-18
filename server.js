@@ -23,7 +23,7 @@ import {
 } from "./sms.js";
 import { requestOtp, liveOtp, checkOtp } from "./codOtp.js";
 import { createPayLinks, payLinksOn, payLinkReport, parseSmsCode, openedLink } from "./payLink.js";
-import { createReminders, checkoutReminderOn, boughtTogether } from "./reminders.js";
+import { createReminders, checkoutReminderOn, reorderOn, boughtTogether, reminderReport } from "./reminders.js";
 import {
   loginOn, emailLoginOn, sessionOf, setSession, accountView,
 } from "./account.js";
@@ -2009,6 +2009,22 @@ app.get("/api/bought-together", (req, res) => {
   }
   res.setHeader("Cache-Control", "public, max-age=3600");
   res.json({ success: true, together: together.map });
+});
+
+// A tap on "Add all to cart" in that box, counted for the admin report.
+app.post("/api/bought-together/added", orderLookupLimiter, (req, res) => {
+  reminders.log.add("together_add");
+  res.json({ success: true });
+});
+
+app.get("/api/admin/reminders/report", adminDataLimiter, requireAdmin, (req, res) => {
+  const { from, to } = req.query;
+  if (!isIsoDay(from) || !isIsoDay(to) || from > to) return res.status(400).json({ error: "Choose a valid date range." });
+  res.json({
+    success: true,
+    on: { reorder: reorderOn(), checkout_reminder: checkoutReminderOn() },
+    ...reminderReport(allOrders(), reminders.log.rows, { from, to }),
+  });
 });
 
 // For the "order placed" page. Like the lookup above, an order number alone is

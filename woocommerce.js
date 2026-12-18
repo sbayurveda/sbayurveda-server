@@ -393,6 +393,7 @@ export function mapAdminOrder(order) {
 
     sourceType: metaValue(order.meta_data, "_wc_order_attribution_source_type") || "",
     utmSource: metaValue(order.meta_data, "_wc_order_attribution_utm_source") || "",
+    utmCampaign: metaValue(order.meta_data, "_wc_order_attribution_utm_campaign") || "",
 
     // Used to reconcile against Razorpay: a captured payment whose id appears on
     // no order is money taken with nothing shipped.
