@@ -122,6 +122,18 @@ function splitName(fullName) {
 // fills in from a tracking script. Orders created through this API never run
 // that script, so the column stayed blank on every order — we pass through
 // what the storefront captured on the customer's first page view instead.
+/**
+ * Whether the visit that led to this order began with a click on a Google ad.
+ * Google adds its own code to the landing address of every ad click, and the
+ * landing address is kept on the order, so this works for past orders too,
+ * even those whose source was recorded as an ordinary search.
+ */
+export function cameFromGoogleAd(meta) {
+  const get = (k) => String(metaValue(meta, `_wc_order_attribution_${k}`) || "");
+  if (/[?&](gclid|gbraid|wbraid|gad_source|gad_campaignid)=[^&#]/i.test(get("session_entry"))) return true;
+  return /^google$/i.test(get("utm_source")) && /^(cpc|ppc|paid.*)$/i.test(get("utm_medium"));
+}
+
 function attributionMeta(attribution) {
   if (!attribution || typeof attribution !== "object") return [];
   const fields = {
@@ -394,6 +406,7 @@ export function mapAdminOrder(order) {
     sourceType: metaValue(order.meta_data, "_wc_order_attribution_source_type") || "",
     utmSource: metaValue(order.meta_data, "_wc_order_attribution_utm_source") || "",
     utmCampaign: metaValue(order.meta_data, "_wc_order_attribution_utm_campaign") || "",
+    adClick: cameFromGoogleAd(order.meta_data),
 
     // Used to reconcile against Razorpay: a captured payment whose id appears on
     // no order is money taken with nothing shipped.

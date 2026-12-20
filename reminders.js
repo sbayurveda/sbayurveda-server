@@ -249,7 +249,7 @@ const NOT_SALES = ["cancelled", "failed", "trash", "refunded", "checkout-draft",
 export function reminderReport(orders, events, { from, to }) {
   const inRange = (d) => d >= from && d <= to;
   const blank = () => ({ texts: 0, orders: 0, value: 0, online: 0 });
-  const out = { reorder: blank(), checkout_reminder: blank(), together: { taps: 0 }, payment: { orders: 0, online: 0 } };
+  const out = { reorder: blank(), checkout_reminder: blank(), together: { taps: 0 }, payment: { orders: 0, online: 0 }, ads: { orders: 0, value: 0, cancelled: 0 } };
   const rows = [];
   for (const e of events) {
     if (!inRange(IST_DAY(e.at))) continue;
@@ -258,7 +258,15 @@ export function reminderReport(orders, events, { from, to }) {
   }
   for (const o of orders) {
     const d = String(o.dateCreated || "").slice(0, 10);
-    if (!inRange(d) || NOT_SALES.includes(o.status)) continue;
+    if (!inRange(d)) continue;
+    if (NOT_SALES.includes(o.status)) {
+      if (o.adClick && ["cancelled", "refunded"].includes(o.status)) out.ads.cancelled += 1;
+      continue;
+    }
+    if (o.adClick) {
+      out.ads.orders += 1;
+      out.ads.value += Number(o.total) || 0;
+    }
     const online = o.paymentMethod !== "cod";
     out.payment.orders += 1;
     if (online) out.payment.online += 1;

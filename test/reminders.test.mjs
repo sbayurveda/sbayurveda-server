@@ -240,3 +240,24 @@ describe("the admin report", () => {
     assert.deepEqual(log.rows.map((e) => e.kind), ["reorder"]);
   });
 });
+
+test("orders from Google ads are counted from the landing address", async () => {
+  const { cameFromGoogleAd } = await import("../woocommerce.js");
+  const { reminderReport } = await import("../reminders.js");
+  const meta = (o) => Object.entries(o).map(([k, value]) => ({ key: `_wc_order_attribution_${k}`, value }));
+  const at = (url) => cameFromGoogleAd(meta({ source_type: "organic", utm_source: "www.google.com", session_entry: url }));
+  assert.equal(at("https://sbayurveda.com/product/1?gclid=abc"), true);
+  assert.equal(at("https://sbayurveda.com/product/1?x=1&gad_source=1"), true);
+  assert.equal(at("https://sbayurveda.com/product/1?srsltid=abc"), false);
+  assert.equal(at("https://sbayurveda.com/product/1?gclid="), false);
+  assert.equal(cameFromGoogleAd(meta({ utm_source: "google", utm_medium: "cpc" })), true);
+  assert.equal(cameFromGoogleAd([]), false);
+
+  const o = (id, adClick, status, total) => ({ id, number: String(id), dateCreated: "2026-12-15T10:00:00", adClick, status, total, paymentMethod: "cod" });
+  const r = reminderReport(
+    [o(1, true, "shipped", 500), o(2, true, "cancelled", 900), o(3, false, "shipped", 700), o(4, true, "pending", 50)],
+    [], { from: "2026-12-14", to: "2026-12-18" },
+  );
+  assert.deepEqual(r.ads, { orders: 1, value: 500, cancelled: 1 });
+  assert.equal(r.payment.orders, 2);
+});
