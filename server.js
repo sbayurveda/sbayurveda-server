@@ -28,6 +28,7 @@ import {
   loginOn, emailLoginOn, sessionOf, setSession, accountView, ordersFor,
 } from "./account.js";
 import { destination, sendLoginOtp, checkLoginOtp } from "./loginOtp.js";
+import { createProfiles } from "./profiles.js";
 import { computeAnalytics } from "./analytics.js";
 import {
   startStore, storeStatus, syncAll, allProducts, allOrders, upsertProduct, upsertOrder,
@@ -1657,7 +1658,7 @@ app.use("/api/account", (req, res, next) => {
 // Also how the site finds out whether sign-in is offered at all.
 app.get("/api/account", accountLimiter, (req, res) => {
   const session = sessionOf(req);
-  res.json({ on: loginOn(), emailOn: emailLoginOn(), ...(session ? accountView(allOrders(), session, { payLinks: payLinksOn() }) : { signedIn: false }) });
+  res.json({ on: loginOn(), emailOn: emailLoginOn(), ...(session ? myAccount(session) : { signedIn: false }) });
 });
 
 app.post("/api/account/otp", loginLimiter, async (req, res) => {
@@ -1679,11 +1680,38 @@ app.post("/api/account/verify", loginLimiter, async (req, res) => {
   try {
     const session = checkLoginOtp(req.body?.id, req.body?.code);
     setSession(req, res, session);
-    res.json({ on: true, emailOn: emailLoginOn(), ...accountView(allOrders(), session, { payLinks: payLinksOn() }) });
+    res.json({ on: true, emailOn: emailLoginOn(), ...myAccount(session) });
   } catch (err) {
     accountError(res, "account-verify", err);
   }
 });
+
+const profiles = createProfiles();
+const myAccount = (session) => accountView(allOrders(), session, { payLinks: payLinksOn(), profile: profiles.get(session) });
+
+const profileLimiter = createRateLimiter({
+  windowMs: FIFTEEN_MIN,
+  max: 60,
+  message: "Too many changes. Please wait a few minutes and try again.",
+});
+
+// Name and saved addresses. Each answers with the whole account, so the page
+// shows exactly what was stored.
+function profileRoute(change) {
+  return (req, res) => {
+    const session = sessionOf(req);
+    if (!session) return res.status(401).json({ error: "Please sign in again." });
+    try {
+      change(session, req);
+      res.json({ on: true, emailOn: emailLoginOn(), ...myAccount(session) });
+    } catch (err) {
+      accountError(res, "account-profile", err);
+    }
+  };
+}
+app.post("/api/account/name", profileLimiter, profileRoute((session, req) => profiles.setName(session, req.body?.name)));
+app.post("/api/account/addresses", profileLimiter, profileRoute((session, req) => profiles.saveAddress(session, req.body || {})));
+app.post("/api/account/addresses/:id/delete", profileLimiter, profileRoute((session, req) => profiles.removeAddress(session, req.params.id)));
 
 // "Pay online" on a COD order in My Account. The sign-in proves whose order it
 // is; the link is made only now, and without an SMS, as they are paying here.

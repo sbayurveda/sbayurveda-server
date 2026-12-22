@@ -121,23 +121,32 @@ function addressView(o) {
 const MAX_ORDERS = 50;
 const MAX_ADDRESSES = 3;
 
-export function accountView(orders, session, { payLinks = false } = {}) {
+export function accountView(orders, session, { payLinks = false, profile = { name: "", addresses: [] } } = {}) {
   const mine = ordersFor(orders, session);
   mine.sort((a, b) => String(b.dateCreated).localeCompare(String(a.dateCreated)));
 
-  const addresses = new Map();
+  // Saved addresses first, the default at the top, as checkout fills in the first.
+  const saved = [...profile.addresses].sort((a, b) => Number(b.isDefault) - Number(a.isDefault)).map((a) => ({ ...a, saved: true }));
+  const keyOf = (a) => [a.name, a.phone, a.flatBuilding, a.pincode].join("|").toLowerCase();
+  const seen = new Set(saved.map(keyOf));
+  const fromOrders = [];
   for (const o of mine) {
+    if (fromOrders.length === MAX_ADDRESSES) break;
     const a = addressView(o);
-    const key = [a.name, a.phone, a.flatBuilding, a.pincode].join("|").toLowerCase();
-    if (a.flatBuilding && a.pincode && !addresses.has(key)) addresses.set(key, a);
-    if (addresses.size === MAX_ADDRESSES) break;
+    const key = keyOf(a);
+    if (a.flatBuilding && a.pincode && !seen.has(key)) { seen.add(key); fromOrders.push(a); }
   }
+  // Their own name: the one they saved, else the buyer's name on their latest
+  // order placed from this number (orders for a friend carry the friend's name
+  // only in the delivery address).
+  const own = mine.find((o) => (session.phone ? phoneOf(o) === session.phone : emailOf(o) === session.email));
   return {
     signedIn: true,
+    name: profile.name || (own ? fullName(own.billing) : ""),
     phone: session.phone || (mine[0] ? phoneOf(mine[0]) : ""),
     phoneProved: Boolean(session.phone),
     email: session.email || (mine[0] ? emailOf(mine[0]) : ""),
     orders: mine.slice(0, MAX_ORDERS).map((o) => orderView(o, payLinks)),
-    addresses: [...addresses.values()],
+    addresses: [...saved, ...fromOrders],
   };
 }

@@ -319,6 +319,42 @@ describe("signing in", () => {
   });
 });
 
+describe("name and saved addresses", () => {
+  const home = { name: "Asha Test", phone: "9811111111", flatBuilding: "House 5, Lane 2", area: "Sector 3", city: "Kurukshetra", state: "Haryana", pincode: "136118" };
+
+  test("the name comes from their own order until they set one", async () => {
+    const phone = newPhone();
+    const o = addOrder({ phone, verified: true });
+    await synced(o);
+    const { jar, view } = await signIn(phone);
+    assert.equal(view.name, "Asha Test");
+    assert.equal((await call("/api/account/name", { name: "  Asha   Sharma " }, { jar })).name, "Asha Sharma");
+    assert.equal((await call("/api/account", undefined, { jar })).name, "Asha Sharma");
+    assert.equal((await call("/api/account/name", { name: "1" }, { jar })).status, 400);
+  });
+
+  test("add, edit, make default and remove; the default comes first", async () => {
+    const phone = newPhone();
+    const o = addOrder({ phone, verified: true, address: "Old Flat 1" });
+    await synced(o);
+    const { jar } = await signIn(phone);
+    let v = await call("/api/account/addresses", home, { jar });
+    assert.deepEqual(v.addresses.map((a) => [a.flatBuilding, Boolean(a.saved), Boolean(a.isDefault)]), [["House 5, Lane 2", true, true], ["Old Flat 1", false, false]]);
+    v = await call("/api/account/addresses", { ...home, flatBuilding: "Office 9", isDefault: true }, { jar });
+    assert.deepEqual(v.addresses.filter((a) => a.saved).map((a) => [a.flatBuilding, a.isDefault]), [["Office 9", true], ["House 5, Lane 2", false]]);
+    const house = v.addresses.find((a) => a.flatBuilding === "House 5, Lane 2");
+    v = await call("/api/account/addresses", { ...house, city: "Karnal" }, { jar });
+    assert.equal(v.addresses.find((a) => a.id === house.id).city, "Karnal");
+    const office = v.addresses.find((a) => a.flatBuilding === "Office 9");
+    v = await call(`/api/account/addresses/${office.id}/delete`, {}, { jar });
+    assert.deepEqual(v.addresses.filter((a) => a.saved).map((a) => [a.id, a.isDefault]), [[house.id, true]]);
+    assert.equal((await call("/api/account/addresses", { ...home, pincode: "12" }, { jar })).status, 400);
+    assert.equal((await call("/api/account/addresses", home)).status, 401);
+    const other = await signIn(newPhone());
+    assert.equal((await call("/api/account/addresses", { ...house, city: "Delhi" }, { jar: other.jar })).status, 404);
+  });
+});
+
 describe("paying a COD order from My Account", () => {
   test("only the signed-in owner can open it, and no SMS is sent", async () => {
     const phone = newPhone();
