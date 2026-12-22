@@ -210,6 +210,7 @@ export async function createWooOrder({ pricedItems, customer, paymentMethod, pay
       meta_data: [
         ...(metaData || []),
         ...(forSomeoneElse ? [{ key: DELIVERY_PHONE_KEY, value: customer.phone }] : []),
+        ...offersOptInMeta(customer),
         ...attributionMeta(attribution),
       ],
     }),
@@ -301,6 +302,16 @@ const SHIPROCKET_META_KEYS = {
 // The number at the delivery address when it isn't the buyer's. WooCommerce
 // keeps it on the shipping address too, but only in newer versions.
 const DELIVERY_PHONE_KEY = "_sba_delivery_phone";
+// The customer's answer to "Email me offers" at checkout, kept with the time
+// so promotional email goes only to people who said yes, and when they did.
+export const OFFERS_OPT_IN_KEY = "_sba_offers_opt_in";
+export function offersOptInMeta(customer, now = new Date()) {
+  if (typeof customer?.offersOptIn !== "boolean") return [];
+  return [
+    { key: OFFERS_OPT_IN_KEY, value: customer.offersOptIn ? "yes" : "no" },
+    { key: `${OFFERS_OPT_IN_KEY}_at`, value: now.toISOString() },
+  ];
+}
 
 // Which messages this customer has already had, e.g. "confirmed,shipped".
 const SMS_SENT_KEY = "_sba_sms_sent";
@@ -370,6 +381,7 @@ export function mapAdminOrder(order) {
     },
     // Set only when the parcel goes to someone other than the buyer.
     deliveryPhone: metaValue(order.meta_data, DELIVERY_PHONE_KEY) || "",
+    offersOptIn: metaValue(order.meta_data, OFFERS_OPT_IN_KEY) || "",
     customerNote: order.customer_note || "",
 
     lineItems,
