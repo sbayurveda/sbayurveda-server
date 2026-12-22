@@ -223,7 +223,7 @@ export function createPayLinks({ razorpay, wc, siteUrl = "https://sbayurveda.com
   }
 
   /** The order's payment link, made if there isn't a usable one. */
-  const linkFor = (orderId) => locked(orderId, async () => {
+  const linkFor = (orderId, { quiet = false } = {}) => locked(orderId, async () => {
     if (!payLinksOn()) throw fail(503, "Payment links are switched off.");
     let order = await wc.load(orderId);
     let no = reasonNotPayable(order);
@@ -237,7 +237,8 @@ export function createPayLinks({ razorpay, wc, siteUrl = "https://sbayurveda.com
       no = reasonNotPayable(order);
       if (no) throw fail(409, no);
       const phone = String(order.billing?.phone || "").replace(/\D/g, "").slice(-10);
-      const canText = /^[6-9]\d{9}$/.test(phone);
+      // quiet: the customer is paying on our site right now, so no SMS about it.
+      const canText = !quiet && /^[6-9]\d{9}$/.test(phone);
       const expires = now + LIFETIME_MS;
       // Our wording compares two prices, so it needs them to differ.
       const ourSms = canText && payLinkSmsOn() && Math.round(amount) < Math.round(order.total) && /^\d+$/.test(String(order.number));

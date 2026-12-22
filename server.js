@@ -25,7 +25,7 @@ import { requestOtp, liveOtp, checkOtp } from "./codOtp.js";
 import { createPayLinks, payLinksOn, payLinkReport, parseSmsCode, openedLink } from "./payLink.js";
 import { createReminders, checkoutReminderOn, reorderOn, boughtTogether, reminderReport } from "./reminders.js";
 import {
-  loginOn, emailLoginOn, sessionOf, setSession, accountView,
+  loginOn, emailLoginOn, sessionOf, setSession, accountView, ordersFor,
 } from "./account.js";
 import { destination, sendLoginOtp, checkLoginOtp } from "./loginOtp.js";
 import { computeAnalytics } from "./analytics.js";
@@ -1657,7 +1657,7 @@ app.use("/api/account", (req, res, next) => {
 // Also how the site finds out whether sign-in is offered at all.
 app.get("/api/account", accountLimiter, (req, res) => {
   const session = sessionOf(req);
-  res.json({ on: loginOn(), emailOn: emailLoginOn(), ...(session ? accountView(allOrders(), session) : { signedIn: false }) });
+  res.json({ on: loginOn(), emailOn: emailLoginOn(), ...(session ? accountView(allOrders(), session, { payLinks: payLinksOn() }) : { signedIn: false }) });
 });
 
 app.post("/api/account/otp", loginLimiter, async (req, res) => {
@@ -1679,9 +1679,27 @@ app.post("/api/account/verify", loginLimiter, async (req, res) => {
   try {
     const session = checkLoginOtp(req.body?.id, req.body?.code);
     setSession(req, res, session);
-    res.json({ on: true, emailOn: emailLoginOn(), ...accountView(allOrders(), session) });
+    res.json({ on: true, emailOn: emailLoginOn(), ...accountView(allOrders(), session, { payLinks: payLinksOn() }) });
   } catch (err) {
     accountError(res, "account-verify", err);
+  }
+});
+
+// "Pay online" on a COD order in My Account. The sign-in proves whose order it
+// is; the link is made only now, and without an SMS, as they are paying here.
+app.post("/api/account/orders/:number/pay", loginLimiter, async (req, res) => {
+  try {
+    const session = sessionOf(req);
+    if (!session) return res.status(401).json({ error: "Please sign in again." });
+    if (!payLinksOn()) return res.status(409).json({ error: "Online payment isn't available for this order. You can pay cash on delivery." });
+    const order = ordersFor(allOrders(), session).find((o) => String(o.number) === String(req.params.number));
+    if (!order) return res.status(404).json({ error: "We couldn't find this order in your account." });
+    const { url, amount } = await payLinks.linkFor(order.id, { quiet: true });
+    res.json({ url, amount });
+  } catch (err) {
+    if (err.status === 409) return res.status(409).json({ error: err.message });
+    console.error("account-pay error:", err.message);
+    res.status(502).json({ error: "We couldn't open the payment page. Please try again in a minute." });
   }
 });
 

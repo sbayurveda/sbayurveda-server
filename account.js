@@ -12,6 +12,7 @@
 import crypto from "crypto";
 import { smsConfigured, mobile } from "./sms.js";
 import { mailConfigured, emailAddress } from "./mailer.js";
+import { reasonNotPayable, onlineAmount } from "./payLink.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 export const SESSION_MS = 90 * DAY_MS;
@@ -82,8 +83,9 @@ export const ordersFor = (orders, session) =>
 
 const fullName = (a = {}) => [a.first_name, a.last_name].filter(Boolean).join(" ").trim();
 
-function orderView(o) {
+function orderView(o, payLinks) {
   const b = o.billing || {};
+  const payOnline = payLinks && !reasonNotPayable(o) ? onlineAmount(o) : null;
   return {
     id: String(o.number),
     date: o.dateCreated,
@@ -95,6 +97,8 @@ function orderView(o) {
     payment: o.paymentMethod === "cod" ? "cod" : "online",
     paymentLabel: o.paymentMethodTitle,
     trackingUrl: o.trackingUrl,
+    // A COD order that can still be paid online: the amount and what it saves.
+    payOnline,
     items: (o.lineItems || []).map((i) => ({ productId: i.productId, name: i.name, qty: i.qty, total: i.total })),
     billingState: b.state,
     billingAddress: { name: fullName(b), line: [b.address_1, b.city, b.state, b.postcode].filter(Boolean).join(", ") },
@@ -117,7 +121,7 @@ function addressView(o) {
 const MAX_ORDERS = 50;
 const MAX_ADDRESSES = 3;
 
-export function accountView(orders, session) {
+export function accountView(orders, session, { payLinks = false } = {}) {
   const mine = ordersFor(orders, session);
   mine.sort((a, b) => String(b.dateCreated).localeCompare(String(a.dateCreated)));
 
@@ -133,7 +137,7 @@ export function accountView(orders, session) {
     phone: session.phone || (mine[0] ? phoneOf(mine[0]) : ""),
     phoneProved: Boolean(session.phone),
     email: session.email || (mine[0] ? emailOf(mine[0]) : ""),
-    orders: mine.slice(0, MAX_ORDERS).map(orderView),
+    orders: mine.slice(0, MAX_ORDERS).map((o) => orderView(o, payLinks)),
     addresses: [...addresses.values()],
   };
 }

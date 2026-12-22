@@ -13,7 +13,7 @@ import { spawn } from "node:child_process";
 
 const [WC, MSG, SMTP, RZP, ON, OFF] = [4751, 4752, 4753, 4756, 4757, 4758];
 Object.assign(process.env, {
-  MSG91_BASE_URL: `http://127.0.0.1:${MSG}`, MSG91_AUTH_KEY: "k", WC_CONSUMER_SECRET: "cs", ACCOUNT_LOGIN: "on",
+  MSG91_BASE_URL: `http://127.0.0.1:${MSG}`, MSG91_AUTH_KEY: "k", WC_CONSUMER_SECRET: "cs", ACCOUNT_LOGIN: "on", COD_PAY_LINK: "on",
   MAIL_HOST: "127.0.0.1", MAIL_PORT: String(SMTP), MAIL_USER: "noreply@sbayurveda.com", MAIL_PASS: "pw",
 });
 const { ordersFor, accountView, makeToken, readToken, SESSION_MS } = await import("../account.js");
@@ -25,6 +25,7 @@ const [ME, FRIEND, OTHER] = ["9800000001", "9800000002", "9800000003"];
 const MAIL = "me@example.com";
 const orders = new Map();
 const texts = [];
+const links = [];
 const mails = [];
 let smtpMode = "ok"; // ok | refuse
 let dir;
@@ -58,7 +59,8 @@ function startFakes() {
   }).listen(MSG));
 
   fakes.push(http.createServer(async (req, res) => {
-    await body(req);
+    const b = await body(req);
+    if (req.url.includes("payment_links")) { links.push({ url: req.url, ...b }); return reply(res, { id: `plink_${links.length}`, short_url: `https://rzp.io/i/${links.length}` }); }
     reply(res, { id: `order_${crypto.randomBytes(6).toString("hex")}` });
   }).listen(RZP));
 
@@ -181,6 +183,19 @@ describe("whose order is it", () => {
     assert.deepEqual(ids(list, { phone: "", email: MAIL }), [10, 12]);
   });
 
+  test("a COD order not yet shipped offers paying online, without the COD fee", () => {
+    const cod = { paymentMethod: "cod", isPaid: false, total: 536, feeLines: [{ name: "Cash on delivery fee", total: 36, totalTax: 0 }] };
+    const list = [
+      o(20, ME, MAIL, cod),
+      o(21, ME, MAIL, { ...cod, trackingCode: "AWB1" }),
+      o(22, ME, MAIL, { paymentMethod: "razorpay", isPaid: true, total: 500 }),
+      o(23, ME, MAIL, { ...cod, status: "cancelled" }),
+    ];
+    const pay = (on) => Object.fromEntries(accountView(list, { phone: ME }, { payLinks: on }).orders.map((x) => [x.id, x.payOnline]));
+    assert.deepEqual(pay(true), { 20: { amount: 500, saving: 36 }, 21: null, 22: null, 23: null });
+    assert.deepEqual(Object.values(pay(false)), [null, null, null, null]);
+  });
+
   test("an empty session matches nothing", () => {
     assert.deepEqual(ids([o(10, "", "")], { phone: "", email: "" }), []);
   });
@@ -301,6 +316,31 @@ describe("signing in", () => {
   test("not from another website", async () => {
     const res = await fetch(`http://127.0.0.1:${ON}/api/account`, { headers: { Origin: "https://evil.example" } });
     assert.equal(res.headers.get("access-control-allow-origin"), null);
+  });
+});
+
+describe("paying a COD order from My Account", () => {
+  test("only the signed-in owner can open it, and no SMS is sent", async () => {
+    const phone = newPhone();
+    const cod = addOrder({ phone, verified: true, payment_method: "cod", payment_method_title: "Cash on delivery", total: "936.00",
+      fee_lines: [{ name: "Cash on delivery fee", total: "36.00", total_tax: "0" }] });
+    const paid = addOrder({ phone, verified: true });
+    await synced(paid);
+    const { jar, view } = await signIn(phone);
+    const mine = Object.fromEntries(view.orders.map((o) => [o.id, o.payOnline]));
+    assert.deepEqual([mine[cod.number], mine[paid.number]], [{ amount: 900, saving: 36 }, null]);
+
+    const before = texts.length;
+    const out = await call(`/api/account/orders/${cod.number}/pay`, {}, { jar });
+    assert.deepEqual([out.status, out.url, out.amount], [200, `https://rzp.io/i/${links.length}`, 900]);
+    assert.equal(links.at(-1).amount, 90000);
+    assert.equal(links.at(-1).customer.contact, undefined);
+    assert.equal(texts.length, before);
+
+    assert.equal((await call(`/api/account/orders/${paid.number}/pay`, {}, { jar })).status, 409);
+    const other = await signIn(newPhone());
+    assert.equal((await call(`/api/account/orders/${cod.number}/pay`, {}, { jar: other.jar })).status, 404);
+    assert.equal((await call(`/api/account/orders/${cod.number}/pay`, {})).status, 401);
   });
 });
 
