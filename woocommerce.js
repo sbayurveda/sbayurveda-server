@@ -309,6 +309,8 @@ const SMS_SENT_KEY = "_sba_sms_sent";
 // that could not be applied. Kept as JSON; see payLink.js.
 const PAY_LINK_KEY = "_sba_pay_link";
 const PAY_ISSUE_KEY = "_sba_pay_issue";
+// A link for the extra a paid order came to after its items were changed.
+const TOP_UP_KEY = "_sba_top_up";
 
 function jsonMeta(metaData, key) {
   try {
@@ -372,6 +374,7 @@ export function mapAdminOrder(order) {
 
     lineItems,
     feeLines,
+    shippingLines: (order.shipping_lines || []).map((l) => ({ id: l.id, total: Number(l.total || 0), totalTax: Number(l.total_tax || 0) })),
     itemsSubtotal,
     itemsTotal,
     extraFees: positiveFees,
@@ -421,6 +424,7 @@ export function mapAdminOrder(order) {
 
     payLink: jsonMeta(order.meta_data, PAY_LINK_KEY),
     payIssue: jsonMeta(order.meta_data, PAY_ISSUE_KEY),
+    topUp: jsonMeta(order.meta_data, TOP_UP_KEY),
 
     trackingUrl: extractTrackingUrl(order.meta_data),
     trackingCode:
@@ -532,8 +536,15 @@ function addressPayload(input) {
   return out;
 }
 
-export async function updateWooOrder(orderId, { status, tracking, markPaid, billing, shipping, shiprocket, smsSent, payment, payLink, payIssue } = {}) {
+export async function updateWooOrder(orderId, { status, tracking, markPaid, billing, shipping, shiprocket, smsSent, payment, payLink, payIssue, items, topUp } = {}) {
   const payload = {};
+
+  // Items changed after ordering (orderEdit.js builds these). WooCommerce
+  // works the totals and tax out again because line items are in the request.
+  if (items && Array.isArray(items.line_items)) {
+    payload.line_items = items.line_items;
+    if (Array.isArray(items.shipping_lines)) payload.shipping_lines = items.shipping_lines;
+  }
 
   // A delivery address is wrong often enough — a missed flat number, a wrong
   // pin code — that correcting it had to mean opening wp-admin. An order the
@@ -597,6 +608,9 @@ export async function updateWooOrder(orderId, { status, tracking, markPaid, bill
 
   if (payLink) {
     payload.meta_data = [...(payload.meta_data || []), { key: PAY_LINK_KEY, value: JSON.stringify(payLink) }];
+  }
+  if (topUp) {
+    payload.meta_data = [...(payload.meta_data || []), { key: TOP_UP_KEY, value: JSON.stringify(topUp) }];
   }
   if (payIssue) {
     payload.meta_data = [...(payload.meta_data || []), { key: PAY_ISSUE_KEY, value: JSON.stringify(payIssue) }];

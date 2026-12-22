@@ -29,6 +29,7 @@ import {
 } from "./account.js";
 import { destination, sendLoginOtp, checkLoginOtp } from "./loginOtp.js";
 import { createProfiles } from "./profiles.js";
+import { createOrderEdits } from "./orderEdit.js";
 import { computeAnalytics } from "./analytics.js";
 import {
   startStore, storeStatus, syncAll, allProducts, allOrders, upsertProduct, upsertOrder,
@@ -503,7 +504,10 @@ app.post("/api/razorpay/webhook", async (req, res) => {
   if (linkId) {
     try {
       const result = await payLinks.confirm(linkId);
-      return res.json({ ok: true, ...(result ? { orderNumber: result.order?.number } : { ignored: event }) });
+      if (result) return res.json({ ok: true, orderNumber: result.order?.number });
+      // Not a COD link. It may be one for the extra after an order was changed.
+      const extra = await orderEdits.topUpPaid(linkId);
+      return res.json({ ok: true, ...(extra ? { orderNumber: extra.order?.number, topUp: true } : { ignored: event }) });
     } catch (err) {
       console.error(`webhook error: PAID LINK NOT APPLIED ${linkId}: ${err.message || err.error?.description}`);
       return res.status(500).json({ error: "Could not record payment" });
@@ -2029,6 +2033,37 @@ const liveOrders = {
 // --- Paying a cash-on-delivery order online ----------------------------------
 
 const payLinks = createPayLinks({ razorpay, wc: liveOrders, siteUrl: process.env.SITE_URL || undefined });
+
+// Changing an order's items from the admin page, until a courier is booked.
+const orderEdits = createOrderEdits({
+  wc: liveOrders, razorpay, payLinks, priceProducts: priceCartItems,
+  rules: { freeAbove: FREE_SHIPPING_THRESHOLD, deliveryFee: SHIPPING_FEE },
+  siteUrl: process.env.SITE_URL || undefined,
+});
+app.post("/api/admin/orders/:id/items/preview", adminDataLimiter, requireAdmin, async (req, res) => {
+  try {
+    res.json({ success: true, ...(await orderEdits.preview(req.params.id, req.body?.lines)) });
+  } catch (err) {
+    courierError(res, "order-edit-preview", err);
+  }
+});
+app.post("/api/admin/orders/:id/items", adminWriteLimiter, requireAdmin, async (req, res) => {
+  try {
+    res.json({ success: true, ...(await orderEdits.apply(req.params.id, req.body?.lines)) });
+  } catch (err) {
+    courierError(res, "order-edit", err);
+  }
+});
+app.post("/api/admin/orders/:id/top-up/check", adminWriteLimiter, requireAdmin, async (req, res) => {
+  try {
+    const order = await getAdminOrder(req.params.id);
+    if (!order.topUp?.id) return res.status(404).json({ error: "This order has no extra-payment link." });
+    const result = await orderEdits.topUpPaid(order.topUp.id);
+    res.json({ success: true, paid: Boolean(result?.paid), order: result?.order || order });
+  } catch (err) {
+    courierError(res, "top-up-check", err);
+  }
+});
 setInterval(() => payLinks.sweep(allOrders()), 10 * 60 * 1000).unref();
 
 // --- Reminder texts and "bought together" ------------------------------------
