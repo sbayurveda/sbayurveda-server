@@ -114,7 +114,7 @@ export function createConsentAsks({ file = FILE, send = msg91Send, now = () => n
       if (!seen || String(o.dateCreated) > String(seen.dateCreated)) latestAnswer.set(email, o);
     }
     for (const o of latestAnswer.values()) o.offersOptIn === "yes" ? yes++ : no++;
-    return { asked: Object.keys(asked).length, waiting: waiting(orders).length, yes, no };
+    return { asked: Object.keys(asked).filter((k) => !k.startsWith("__plan:")).length, waiting: waiting(orders).length, yes, no };
   }
 
   /**
@@ -163,5 +163,36 @@ export function createConsentAsks({ file = FILE, send = msg91Send, now = () => n
     return { dryRun: false, sent, failures, waiting: waiting(orders).length };
   }
 
-  return { status, sendAsks, waiting };
+  /**
+   * One planned send: runs once, at or after `at`, but never more than
+   * `graceMs` late, so a server that was down or restarted much later does
+   * not surprise anyone. Done is remembered in the asked file.
+   */
+  async function runPlanned({ plan, orders, siteUrl, graceMs = 6 * 60 * 60 * 1000 }) {
+    const key = `__plan:${plan.id}`;
+    if (asked[key]) return { skipped: "already done" };
+    const t = now().getTime();
+    const at = Date.parse(plan.at);
+    if (t < at) return { skipped: "not yet" };
+    if (t > at + graceMs) return { skipped: "too late" };
+    asked[key] = now().toISOString();
+    save();
+    const result = await sendAsks({ orders, templateId: plan.templateId, siteUrl, limit: plan.limit, dryRun: false });
+    asked[key] = `${asked[key]} sent ${result.sent}${result.failures.length ? ` failed: ${result.failures[0]}` : ""}`;
+    save();
+    return result;
+  }
+
+  const planState = (plan) => asked[`__plan:${plan.id}`] || "";
+
+  return { status, sendAsks, waiting, runPlanned, planState };
 }
+
+// The send the shop owner approved on 23 Dec 2026: everyone not yet asked,
+// on 1 January when the month's 5,000 free emails start.
+export const NEW_YEAR_ASK = {
+  id: "2027-01-01-consent-ask",
+  at: "2027-01-01T04:30:00.000Z", // 10:00 IST
+  templateId: "offers_consent_ask",
+  limit: 4900,
+};

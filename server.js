@@ -30,7 +30,7 @@ import {
 import { destination, sendLoginOtp, checkLoginOtp } from "./loginOtp.js";
 import { createProfiles } from "./profiles.js";
 import { createOrderEdits } from "./orderEdit.js";
-import { createConsentAsks, checkConsentToken, PREVIEW_ORDER } from "./offersConsent.js";
+import { createConsentAsks, checkConsentToken, PREVIEW_ORDER, NEW_YEAR_ASK } from "./offersConsent.js";
 import { computeAnalytics } from "./analytics.js";
 import {
   startStore, storeStatus, syncAll, allProducts, allOrders, upsertProduct, upsertOrder,
@@ -2320,8 +2320,28 @@ app.post("/api/offers/consent", consentLimiter, async (req, res) => {
 });
 
 app.get("/api/admin/offers-consent", adminDataLimiter, requireAdmin, (req, res) => {
-  res.json({ success: true, ...consentAsks.status(allOrders()) });
+  res.json({
+    success: true,
+    ...consentAsks.status(allOrders()),
+    planned: { at: NEW_YEAR_ASK.at, templateId: NEW_YEAR_ASK.templateId, done: consentAsks.planState(NEW_YEAR_ASK) },
+  });
 });
+
+// Checks once a minute whether the planned send is due. It waits for the
+// order copy to be loaded, so nobody is missed for want of a sync.
+setInterval(async () => {
+  if (!storeStatus().syncedAt?.orders) return;
+  try {
+    const r = await consentAsks.runPlanned({
+      plan: NEW_YEAR_ASK,
+      orders: allOrders(),
+      siteUrl: process.env.SITE_URL || "https://sbayurveda.com",
+    });
+    if (!r.skipped) console.log(`offers-consent planned send: sent ${r.sent}, failures ${r.failures.length}`);
+  } catch (err) {
+    console.error("offers-consent planned send error:", err.message);
+  }
+}, 60 * 1000).unref();
 
 // Sends the ask. A dry run (the default) sends nothing and says how many it
 // would; testTo sends one copy with a preview link that saves nothing.

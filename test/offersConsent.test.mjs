@@ -96,3 +96,27 @@ test("status counts each person's latest answer", () => {
   const s = asks.status([o(1, "a@x.com", { offersOptIn: "no" }), o(2, "a@x.com", { offersOptIn: "yes" }), o(3, "b@x.com", { offersOptIn: "no" }), o(4, "c@x.com")]);
   assert.deepEqual(s, { asked: 0, waiting: 1, yes: 1, no: 1 });
 });
+
+test("the planned send runs once, on time, and not if far too late", async () => {
+  process.env.MSG91_AUTH_KEY = "k";
+  const plan = { id: "p1", at: "2027-01-01T04:30:00.000Z", templateId: "tpl", limit: 10 };
+  const orders = [o(1, "a@x.com"), o(2, "b@x.com")];
+  let clock = new Date("2027-01-01T04:00:00.000Z");
+  const calls = [];
+  const file = tmp();
+  const asks = createConsentAsks({ file, send: async (b) => calls.push(b), now: () => clock });
+  assert.equal((await asks.runPlanned({ plan, orders, siteUrl: "https://s" })).skipped, "not yet");
+  clock = new Date("2027-01-01T04:31:00.000Z");
+  const r = await asks.runPlanned({ plan, orders, siteUrl: "https://s" });
+  assert.equal(r.sent, 2);
+  assert.equal((await asks.runPlanned({ plan, orders, siteUrl: "https://s" })).skipped, "already done");
+  assert.match(asks.planState(plan), /sent 2/);
+  assert.equal(asks.status(orders).asked, 2);
+  // A restart reads the file and does not send again.
+  const again = createConsentAsks({ file, send: async (b) => calls.push(b), now: () => clock });
+  assert.equal((await again.runPlanned({ plan, orders, siteUrl: "https://s" })).skipped, "already done");
+  assert.equal(calls.length, 1);
+
+  const late = createConsentAsks({ file: tmp(), send: async (b) => calls.push(b), now: () => new Date("2027-01-01T12:00:00.000Z") });
+  assert.equal((await late.runPlanned({ plan, orders, siteUrl: "https://s" })).skipped, "too late");
+});
