@@ -30,6 +30,7 @@ import {
 import { destination, sendLoginOtp, checkLoginOtp } from "./loginOtp.js";
 import { createProfiles } from "./profiles.js";
 import { createOrderEdits } from "./orderEdit.js";
+import { createConsentAsks, checkConsentToken, PREVIEW_ORDER } from "./offersConsent.js";
 import { computeAnalytics } from "./analytics.js";
 import {
   startStore, storeStatus, syncAll, allProducts, allOrders, upsertProduct, upsertOrder,
@@ -2290,6 +2291,54 @@ app.post("/api/courier/updates", (req, res) => {
   res.json({ ok: true });
   if (req.body?.awb || req.body?.sr_order_id) {
     enqueueUpdate(req.body, () => ({ orders: allOrders(), wc: courierOrders }));
+  }
+});
+
+// --- asking past customers for offers by email ------------------------------
+
+const consentAsks = createConsentAsks();
+const consentLimiter = createRateLimiter({
+  windowMs: FIFTEEN_MIN,
+  max: 30,
+  message: "Too many tries. Please wait a few minutes and try again.",
+});
+
+// Pressed on the shop's /email-offers page. The link in the email only opens
+// that page; this button press is what records the answer.
+app.post("/api/offers/consent", consentLimiter, async (req, res) => {
+  const { o, t, answer } = req.body || {};
+  if (answer !== "yes" && answer !== "no") return res.status(400).json({ error: "Please choose yes or no." });
+  if (!checkConsentToken(o, t)) return res.status(400).json({ error: "This link isn't valid. Please use the link in our email." });
+  if (Number(o) === PREVIEW_ORDER) return res.json({ success: true, answer, preview: true });
+  try {
+    upsertOrder(await updateWooOrder(o, { offersOptIn: { value: answer, source: "email" } }));
+    res.json({ success: true, answer });
+  } catch (err) {
+    console.error("offers-consent error:", err.message);
+    res.status(502).json({ error: "Could not save your answer. Please try again." });
+  }
+});
+
+app.get("/api/admin/offers-consent", adminDataLimiter, requireAdmin, (req, res) => {
+  res.json({ success: true, ...consentAsks.status(allOrders()) });
+});
+
+// Sends the ask. A dry run (the default) sends nothing and says how many it
+// would; testTo sends one copy with a preview link that saves nothing.
+app.post("/api/admin/offers-consent/send", adminWriteLimiter, requireAdmin, async (req, res) => {
+  const { templateId, limit, dryRun = true, testTo } = req.body || {};
+  try {
+    const result = await consentAsks.sendAsks({
+      orders: allOrders(),
+      templateId: typeof templateId === "string" ? templateId.trim() : "",
+      siteUrl: process.env.SITE_URL || "https://sbayurveda.com",
+      limit,
+      dryRun: dryRun !== false,
+      testTo,
+    });
+    res.json({ success: true, ...result });
+  } catch (err) {
+    res.status(err.status || 502).json({ error: err.message });
   }
 });
 

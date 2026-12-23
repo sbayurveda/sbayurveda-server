@@ -8,6 +8,7 @@ test("a ticked box is saved as yes, with the time", () => {
   assert.deepEqual(offersOptInMeta({ offersOptIn: true }, at), [
     { key: OFFERS_OPT_IN_KEY, value: "yes" },
     { key: `${OFFERS_OPT_IN_KEY}_at`, value: "2026-12-22T10:00:00.000Z" },
+    { key: `${OFFERS_OPT_IN_KEY}_source`, value: "checkout" },
   ]);
 });
 

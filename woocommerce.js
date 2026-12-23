@@ -305,11 +305,12 @@ const DELIVERY_PHONE_KEY = "_sba_delivery_phone";
 // The customer's answer to "Email me offers" at checkout, kept with the time
 // so promotional email goes only to people who said yes, and when they did.
 export const OFFERS_OPT_IN_KEY = "_sba_offers_opt_in";
-export function offersOptInMeta(customer, now = new Date()) {
+export function offersOptInMeta(customer, now = new Date(), source = "checkout") {
   if (typeof customer?.offersOptIn !== "boolean") return [];
   return [
     { key: OFFERS_OPT_IN_KEY, value: customer.offersOptIn ? "yes" : "no" },
     { key: `${OFFERS_OPT_IN_KEY}_at`, value: now.toISOString() },
+    { key: `${OFFERS_OPT_IN_KEY}_source`, value: source },
   ];
 }
 
@@ -548,7 +549,7 @@ function addressPayload(input) {
   return out;
 }
 
-export async function updateWooOrder(orderId, { status, tracking, markPaid, billing, shipping, shiprocket, smsSent, payment, payLink, payIssue, items, topUp } = {}) {
+export async function updateWooOrder(orderId, { status, tracking, markPaid, billing, shipping, shiprocket, smsSent, payment, payLink, payIssue, items, topUp, offersOptIn } = {}) {
   const payload = {};
 
   // Items changed after ordering (orderEdit.js builds these). WooCommerce
@@ -612,6 +613,14 @@ export async function updateWooOrder(orderId, { status, tracking, markPaid, bill
       .filter(([field]) => shiprocket[field] !== undefined)
       .map(([field, key]) => ({ key, value: String(shiprocket[field] ?? "").slice(0, 100) }));
     if (meta.length) payload.meta_data = [...(payload.meta_data || []), ...meta];
+  }
+
+  // A customer's answer to "Email me offers", given after ordering.
+  if (offersOptIn && (offersOptIn.value === "yes" || offersOptIn.value === "no")) {
+    payload.meta_data = [
+      ...(payload.meta_data || []),
+      ...offersOptInMeta({ offersOptIn: offersOptIn.value === "yes" }, new Date(), offersOptIn.source),
+    ];
   }
 
   if (Array.isArray(smsSent)) {
