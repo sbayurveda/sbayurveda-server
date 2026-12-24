@@ -129,6 +129,7 @@ function fakeShiprocket() {
   listen(SHIP, async (req, res) => {
     const b = req.method === "POST" ? await body(req) : {};
     if (req.url.endsWith("/auth/login")) return reply(res, { token: "t" });
+    if (req.url.endsWith("/settings/company/pickup")) return reply(res, { data: { shipping_address: [{ pickup_location: "Primary", pin_code: "136156" }] } });
     if (req.url.endsWith("/orders/create/adhoc")) { shipments.push(b); return reply(res, { order_id: 1, shipment_id: 2 }); }
     if (req.url.endsWith("/courier/assign/awb")) return reply(res, { awb_assign_status: 1, response: { data: { awb_code: "AWB1", courier_name: "Test Courier" } } });
     reply(res, { pickup_status: 1, response: {} });

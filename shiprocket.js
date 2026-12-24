@@ -153,14 +153,14 @@ function deliveryAddress(order) {
   return out;
 }
 
-export function buildOrderPayload(order, parcel, { reference, hsnFor = () => "" } = {}) {
+export function buildOrderPayload(order, parcel, { reference, hsnFor = () => "", pickupName = PICKUP } = {}) {
   const a = deliveryAddress(order);
   const items = (order.lineItems || []).filter((i) => i.qty > 0);
   if (!items.length) throw fail(400, "This order has no items to ship.");
   return {
     order_id: String(reference || order.number),
     order_date: String(order.dateCreated || "").slice(0, 16).replace("T", " "),
-    pickup_location: PICKUP,
+    pickup_location: pickupName,
     billing_customer_name: a.first,
     billing_last_name: a.last,
     billing_address: a.address1,
@@ -190,17 +190,26 @@ export function buildOrderPayload(order, parcel, { reference, hsnFor = () => "" 
 
 // --- prices ------------------------------------------------------------------
 
-let pickupPin = null;
+let pickup = null; // { name, pin } as saved in Shiprocket
 
-async function pickupPincode() {
-  if (pickupPin) return pickupPin;
+// The pickup address as Shiprocket has it. Matching ignores capitals and
+// spaces, but bookings must send the name exactly as saved: Shiprocket
+// refuses "Primary" for an address saved as "primary" ("Wrong Pickup location
+// entered"), even though its price check accepts the pin code either way.
+async function pickupAddress() {
+  if (pickup) return pickup;
   const data = await call("/settings/company/pickup");
   const all = data?.data?.shipping_address || [];
-  const match = all.find((p) => clean(p.pickup_location).toLowerCase() === PICKUP.toLowerCase());
-  if (!match) throw fail(502, `Shiprocket has no pickup address named "${PICKUP}".`);
-  pickupPin = String(match.pin_code);
-  return pickupPin;
+  const want = clean(PICKUP).toLowerCase();
+  const match = all.find((p) => clean(p.pickup_location).toLowerCase() === want) || (all.length === 1 ? all[0] : null);
+  if (!match) {
+    const names = all.map((p) => `"${p.pickup_location}"`).join(", ") || "none";
+    throw fail(502, `Shiprocket has no pickup address named "${PICKUP}". Saved addresses: ${names}.`);
+  }
+  pickup = { name: String(match.pickup_location), pin: String(match.pin_code) };
+  return pickup;
 }
+const pickupPincode = async () => (await pickupAddress()).pin;
 
 export async function courierRates(order, parcel) {
   const a = deliveryAddress(order);
@@ -301,7 +310,7 @@ export async function bookShipment(orderId, parcelInput, courierId, { wc, hsnFor
       const reference = nextReference(order.number, ship.reference);
       const created = await call("/orders/create/adhoc", {
         method: "POST",
-        body: buildOrderPayload(order, parcel, { reference, hsnFor }),
+        body: buildOrderPayload(order, parcel, { reference, hsnFor, pickupName: (await pickupAddress()).name }),
       });
       if (!created.order_id || !created.shipment_id) {
         throw fail(502, `Shiprocket did not accept the order. ${errorText(created)}`.trim());
@@ -470,6 +479,6 @@ export function enqueueUpdate(event, deps, delays = [0, 5000, 30000]) {
 // Test seam.
 export function _reset() {
   token = null;
-  pickupPin = null;
+  pickup = null;
   booking.clear();
 }

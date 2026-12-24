@@ -222,6 +222,25 @@ describe("booking", () => {
     assert.equal(count("/auth/login"), 2);
   });
 
+  test("the pickup name is sent exactly as Shiprocket saved it", async () => {
+    replies["/settings/company/pickup"] = () => [200, { data: { shipping_address: [{ pickup_location: "primary ", pin_code: "136156" }] } }];
+    await book(store(makeOrder()));
+    const created = calls.find((c) => c.path === "/orders/create/adhoc");
+    assert.equal(created.body.pickup_location, "primary ");
+  });
+
+  test("with one saved address under another name, that address is used", async () => {
+    replies["/settings/company/pickup"] = () => [200, { data: { shipping_address: [{ pickup_location: "Home", pin_code: "136156" }] } }];
+    await book(store(makeOrder()));
+    assert.equal(calls.find((c) => c.path === "/orders/create/adhoc").body.pickup_location, "Home");
+  });
+
+  test("with several addresses and none matching, nothing is booked and the names are listed", async () => {
+    replies["/settings/company/pickup"] = () => [200, { data: { shipping_address: [{ pickup_location: "Home", pin_code: "1" }, { pickup_location: "Shop", pin_code: "2" }] } }];
+    await assert.rejects(book(store(makeOrder())), /"Home", "Shop"/);
+    assert.equal(count("/orders/create/adhoc"), 0);
+  });
+
   test("references count up", () => {
     assert.equal(sr.nextReference("16250", ""), "16250");
     assert.equal(sr.nextReference("16250", "16250"), "16250-2");
